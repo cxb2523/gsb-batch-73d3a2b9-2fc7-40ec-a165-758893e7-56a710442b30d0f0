@@ -1,7 +1,6 @@
 'use client';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import WebAudioRenderer from '@elemaudio/web-renderer';
-import {el} from '@elemaudio/core';
 import resolveConfig from 'tailwindcss/resolveConfig';
 import tailwindConfig from '@/../tailwind.config';
 import {
@@ -13,8 +12,6 @@ import {
 } from '@/utils/math';
 import {midiNoteToFreq} from '@/utils/math/midi';
 import {keyCodes} from '@/constants/key-codes';
-import {useElConst} from '@/components/hooks/useElConst';
-import {useElConstBool} from '@/components/hooks/useElConstBool';
 import {Meter} from '@/components/ui/Meter';
 import {KnobPercentage} from '@/components/ui/KnobPercentage';
 import {KnobAdr} from '@/components/ui/KnobAdr';
@@ -27,6 +24,15 @@ import {SynthPageSkeleton} from './SynthPageSkeleton';
 import {KnobsLayout} from './KnobsLayout';
 import {SynthPageLayout} from './SynthPageLayout';
 import {MidiSelector} from './MidiSelector';
+import {RenderScheduler} from './renderScheduler';
+import {
+  defaultSynthParams,
+  gateClosed,
+  gateOpen,
+  synthParamKeys,
+  renderSynthGraph,
+  type SynthParams,
+} from './synthGraph';
 
 const {colors} = resolveConfig(tailwindConfig).theme;
 
@@ -48,21 +54,50 @@ export function SynthPage() {
     const ctx = ctxRef.current;
     const core = coreRef.current;
 
-    (async () => {
-      const node = await core.initialize(ctx);
-      node.connect(ctx.destination);
+    let isDisposed = false;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+    void (async () => {
+      try {
+        const node = await core.initialize(ctx);
+        if (isDisposed) {
+          return;
+        }
+
+        node.connect(ctx.destination);
+      } catch {
+        // Initialization can race with teardown (e.g. the effect re-running
+        // in React StrictMode). A fresh context/renderer is created by the
+        // next effect run in that case.
+      }
     })();
 
-    let timeoutId: ReturnType<typeof setTimeout>;
-
-    core.on('load', () => {
+    const onLoad = () => {
       timeoutId = setTimeout(() => {
         setIsReady(true);
       }, 500); // Giving 0.5s more, so UI won't be janky when this component lazy-loaded very quickly.
-    });
+    };
+
+    core.on('load', onLoad);
 
     return () => {
-      clearTimeout(timeoutId);
+      isDisposed = true;
+
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
+
+      core.off('load', onLoad);
+      core.reset();
+      void ctx.close().catch(() => {
+        // The context may already be closed by the browser or a previous
+        // teardown; there is nothing else to do here.
+      });
+
+      // Drop the references so a re-run of this effect (StrictMode remount)
+      // builds a fresh AudioContext and renderer instead of reusing closed ones.
+      ctxRef.current = undefined;
+      coreRef.current = undefined;
     };
   }, []);
 
@@ -90,33 +125,10 @@ type SynthPageMainProps = {
 };
 
 function SynthPageMain({ctx, core}: SynthPageMainProps) {
-  const gateKey = 'gate';
-  const gateDefault = false;
-  const gateConst = useElConstBool(gateKey, gateDefault);
+  const [freq, setFreq] = useState<number>(defaultSynthParams.freq);
 
-  const freqKey = 'freq';
-  const freqDefault = 440;
-  const freqConst = useElConst(freqKey, freqDefault);
-  const [freq, setFreq] = useState<number>(freqDefault);
-
-  const attackKey = 'attack';
-  const attackDefault = 0.001;
-  const attackConst = useElConst(attackKey, attackDefault);
-
-  const decayKey = 'decay';
-  const decayDefault = 0.6;
-  const decayConst = useElConst(decayKey, decayDefault);
-
-  const sustainKey = 'sustain';
-  const sustainDefault = 0.7;
-  const sustainConst = useElConst(sustainKey, sustainDefault);
-
-  const releaseKey = 'release';
-  const releaseDefault = 0.6;
-  const releaseConst = useElConst(releaseKey, releaseDefault);
-
-  const meterLeftSource = 'meter:left';
-  const meterRightSource = 'meter:right';
+  const meterLeftSource = synthParamKeys.meterLeft;
+  const meterRightSource = synthParamKeys.meterRight;
 
   const meterLeftRef = useRef<HTMLCanvasElement>(null);
   const meterRightRef = useRef<HTMLCanvasElement>(null);
@@ -124,53 +136,108 @@ function SynthPageMain({ctx, core}: SynthPageMainProps) {
   useMeter({core, meterRef: meterLeftRef, source: meterLeftSource});
   useMeter({core, meterRef: meterRightRef, source: meterRightSource});
 
-  const renderAudio = useCallback(async () => {
-    if (ctx.state !== 'running') {
-      await ctx.resume();
-    }
+  // The latest complete parameter version. `commitParams` always replaces it
+  // with a fresh object, so every snapshot handed to the scheduler is immutable
+  // and a render can safely hold its reference across an await.
+  const paramsRef = useRef<SynthParams>({...defaultSynthParams});
 
-    const gate = gateConst.get();
-    const freq = freqConst.get();
-    const attack = attackConst.get();
-    const decay = decayConst.get();
-    const sustain = sustainConst.get();
-    const release = releaseConst.get();
-    const envelope = el.adsr(attack, decay, sustain, release, gate);
-    const sine = el.cycle(freq);
-    const out = el.mul(envelope, sine);
-    core.render(
-      el.meter({name: meterLeftSource}, out),
-      el.meter({name: meterRightSource}, out),
+  // Set to false on unmount or when the AudioContext reaches 'closed'. An
+  // in-flight render callback may be awaiting `ctx.resume()`; this guard keeps
+  // it from touching the renderer after teardown.
+  const isAliveRef = useRef<boolean>(true);
+
+  /**
+   * The single render step executed by the scheduler. It builds the whole
+   * graph from the one snapshot the scheduler assigned to this turn, so the
+   * gate and frequency/ADSR values are always read from the same version.
+   */
+  const renderSnapshot = useCallback(
+    async (params: SynthParams) => {
+      if (!isAliveRef.current) {
+        return;
+      }
+
+      if (ctx.state !== 'running') {
+        try {
+          await ctx.resume();
+        } catch {
+          // Resume can fail while the context is closing/closed. The scheduler
+          // chain stays alive and the next parameter update retries.
+          return;
+        }
+      }
+
+      if (!isAliveRef.current || ctx.state === 'closed') {
+        return;
+      }
+
+      renderSynthGraph(core, params);
+    },
+    [ctx, core],
+  );
+
+  const schedulerRef = useRef<RenderScheduler<SynthParams>>();
+
+  useEffect(() => {
+    isAliveRef.current = true;
+
+    const scheduler = new RenderScheduler<SynthParams>(
+      paramsRef.current,
+      renderSnapshot,
     );
-  }, [
-    ctx,
-    core,
-    gateConst,
-    freqConst,
-    attackConst,
-    decayConst,
-    sustainConst,
-    releaseConst,
-  ]);
+    schedulerRef.current = scheduler;
+
+    const onContextStateChange = () => {
+      if (ctx.state === 'closed') {
+        isAliveRef.current = false;
+        // Cancels the queued follow-up and ignores all later updates.
+        scheduler.dispose();
+      }
+    };
+
+    ctx.addEventListener('statechange', onContextStateChange);
+
+    return () => {
+      ctx.removeEventListener('statechange', onContextStateChange);
+      isAliveRef.current = false;
+      scheduler.dispose();
+
+      if (schedulerRef.current === scheduler) {
+        schedulerRef.current = undefined;
+      }
+    };
+  }, [ctx, renderSnapshot]);
+
+  /**
+   * Apply a partial patch to the current parameters and enqueue one ordered
+   * render carrying the resulting full snapshot.
+   */
+  const commitParams = useCallback((patch: Partial<SynthParams>) => {
+    const nextParams: SynthParams = {
+      ...paramsRef.current,
+      ...patch,
+    };
+    paramsRef.current = nextParams;
+    schedulerRef.current?.update(nextParams);
+  }, []);
 
   const play = useCallback(() => {
-    gateConst.update(true);
-    void renderAudio();
-  }, [gateConst, renderAudio]);
+    commitParams({gate: gateOpen});
+  }, [commitParams]);
 
   const stop = useCallback(() => {
-    gateConst.update(false);
-    void renderAudio();
-  }, [gateConst, renderAudio]);
+    commitParams({gate: gateClosed});
+  }, [commitParams]);
 
   const playNote = useCallback(
     (midiNote: number) => {
       const value = midiNoteToFreq(midiNote);
-      freqConst.update(value);
       setFreq(value);
-      play();
+      // Frequency and gate-open are committed as ONE paired snapshot, so the
+      // render can never pair an open gate with a stale frequency.
+      commitParams({freq: value, gate: gateOpen});
     },
-    [freqConst, play],
+    [commitParams],
   );
 
   useEffect(() => {
@@ -215,48 +282,43 @@ function SynthPageMain({ctx, core}: SynthPageMainProps) {
             isLarge
             title='Frequency'
             kind='frequency'
-            defaultValue={freqDefault}
+            defaultValue={defaultSynthParams.freq}
             value={freq}
             onChange={(newValue) => {
-              freqConst.update(newValue);
-              void renderAudio();
+              commitParams({freq: newValue});
               setFreq(newValue);
             }}
           />
           <KnobInput
             title='Attack'
             kind='adr'
-            defaultValue={attackDefault}
+            defaultValue={defaultSynthParams.attack}
             onChange={(newValue) => {
-              attackConst.update(newValue);
-              void renderAudio();
+              commitParams({attack: newValue});
             }}
           />
           <KnobInput
             title='Decay'
             kind='adr'
-            defaultValue={decayDefault}
+            defaultValue={defaultSynthParams.decay}
             onChange={(newValue) => {
-              decayConst.update(newValue);
-              void renderAudio();
+              commitParams({decay: newValue});
             }}
           />
           <KnobInput
             title='Sustain'
             kind='percentage'
-            defaultValue={sustainDefault}
+            defaultValue={defaultSynthParams.sustain}
             onChange={(newValue) => {
-              sustainConst.update(newValue);
-              void renderAudio();
+              commitParams({sustain: newValue});
             }}
           />
           <KnobInput
             title='Release'
             kind='adr'
-            defaultValue={releaseDefault}
+            defaultValue={defaultSynthParams.release}
             onChange={(newValue) => {
-              releaseConst.update(newValue);
-              void renderAudio();
+              commitParams({release: newValue});
             }}
           />
         </KnobsLayout>
@@ -353,7 +415,7 @@ const useMeter = ({
       max: number;
     };
 
-    core.on('meter', (event: MeterEvent) => {
+    const onMeterEvent = (event: MeterEvent) => {
       if (event.source !== source) {
         return;
       }
@@ -366,7 +428,9 @@ const useMeter = ({
       } else {
         volumeDb.setTargetValue(db);
       }
-    });
+    };
+
+    core.on('meter', onMeterEvent);
 
     let rafHandle: number | undefined;
 
@@ -390,6 +454,8 @@ const useMeter = ({
     rafHandle = requestAnimationFrame(drawMeter);
 
     return () => {
+      core.off('meter', onMeterEvent);
+
       if (rafHandle) {
         cancelAnimationFrame(rafHandle);
       }

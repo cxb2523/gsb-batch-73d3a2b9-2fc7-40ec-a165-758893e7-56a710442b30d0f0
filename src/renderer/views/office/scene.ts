@@ -1,36 +1,46 @@
 // The Building view's 3D scene: a Manhattan office tower where each workspace is a floor and
 // each agent session has its own office. Agents sit and work at their desks; when one messages
 // another through Agent Teams it walks over, says it, and walks back.
+//
+// Rendering is disposable, conversation state is not: a floor's geometry is torn down and
+// rebuilt whenever the tower is rebuilt (focus change, floors appearing/disappearing, a resize
+// changing the column count), but queued/in-flight conversations live in `Conversations`. When
+// the floor comes back, the walk resumes on a route recomputed from the new office slots.
+// Name plates, status markers and speech bubbles belong to the rebuilt views, so a rebuild can
+// never duplicate them or leave them hanging off a removed object.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { SessionStatus } from '@shared/types';
 import {
   along,
   colsFor,
+  colsForView,
   floorPlan,
   FLOOR_H,
   hash,
   pathLength,
-  route,
   type FloorPlan,
   type OfficeSlot,
   type Pt,
 } from './layout';
+import { Conversations } from './conversation';
 import {
+  acquireModels,
   bookshelf,
   box,
   car,
   chair,
   coffeeTable,
   desk,
-  disposeModels,
   disposeSprite,
+  disposeTree,
   facadeTexture,
   labelSprite,
   mat,
   PALETTE,
   person,
   plant,
+  releaseModels,
   screenTexture,
   sofa,
   streetLight,
@@ -79,18 +89,8 @@ const STATUS_WORD: Record<SessionStatus, string> = {
   exited: 'away',
 };
 
-interface Walk {
-  toId: string;
-  text: string;
-  phase: 'go' | 'talk' | 'back';
-  path: Pt[];
-  len: number;
-  dist: number;
-  until: number;
-  bubble?: THREE.Sprite;
-}
-
-interface Agent {
+/** Rendered state for one agent on the floor currently shown. */
+interface AgentView {
   info: AgentInfo;
   slot: OfficeSlot;
   person: Person;
@@ -100,10 +100,12 @@ interface Agent {
   plate: THREE.Sprite | null;
   plateKey: string;
   marker: THREE.Sprite | null;
-  queue: Walk[];
-  walk: Walk | null;
+  /** Bubble owned by this view (never shared, never duplicated across rebuilds). */
+  bubble: THREE.Sprite | null;
   phase: number;
   lookAt: number | null;
+  /** Notices waiting for this agent while its floor is not rendered. */
+  pending: { text: string; title: string }[];
 }
 
 const floorY = (k: number) => LOBBY_H + k * FLOOR_H;
@@ -129,13 +131,18 @@ export class BuildingScene {
   private structureKey = '';
   private plan: FloorPlan = floorPlan(2);
   private focused: number | null = null;
-  private agents = new Map<string, Agent>();
+  /** Rendered agents on the focused floor. Render-only; rebuilt from `talks` every time. */
+  private agents = new Map<string, AgentView>();
+  /** Conversation state (survives floor/tower rebuilds) and message-id dedup. */
+  private talks = new Conversations();
+  /** Notices for agents whose floor is not rendered, flushed when that floor is built. */
+  private pendingNotices = new Map<string, { text: string; title: string }[]>();
+  private notices: { sprite: THREE.Sprite; until: number; owner: string }[] = [];
   private pickables: THREE.Object3D[] = [];
   private hovered: THREE.MeshStandardMaterial | null = null;
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2();
   private tween: { from: THREE.Vector3; to: THREE.Vector3; z0: number; z1: number; t: number } | null = null;
-  private notices: { sprite: THREE.Sprite; until: number }[] = [];
   private disposed = false;
 
   constructor(
@@ -143,6 +150,7 @@ export class BuildingScene {
     private cb: Callbacks,
     private projectName: string,
   ) {
+    acquireModels();
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
@@ -197,49 +205,77 @@ export class BuildingScene {
   // ---------------------------------------------------------------- public API
 
   setFloors(floors: FloorInfo[]): void {
-    const key = JSON.stringify(floors.map((f) => [f.id, f.agents.map((a) => a.id)]));
+    if (this.disposed) return;
     this.floors = floors;
+    const required = Math.max(2, ...floors.map((f) => colsFor(f.agents.length)));
+    const cols = colsForView(required, this.el.clientWidth || 800);
+    const plan = floorPlan(cols);
+    const footprintChanged = plan.width !== this.plan.width || plan.depth !== this.plan.depth;
+    this.plan = plan;
+
+    // Refresh the logical model first: this prunes conversations whose speaker/target left, so
+    // nothing stale survives the geometry rebuild that may follow.
+    this.talks.sync(
+      floors.map((f) => ({ agents: f.agents.map((a, i) => ({ id: a.id, slot: plan.offices[i]!, status: a.status })) })),
+    );
+    // Notes waiting for an agent that no longer exists would otherwise sit around forever.
+    for (const id of [...this.pendingNotices]) if (!this.talks.place(id[0])) this.pendingNotices.delete(id[0]);
+
+    const key = JSON.stringify(floors.map((f) => [f.id, f.agents.map((a) => a.id), cols]));
     if (key !== this.structureKey) {
       this.structureKey = key;
-      const cols = Math.max(2, ...floors.map((f) => colsFor(f.agents.length)));
-      const plan = floorPlan(cols);
-      const resized = plan.width !== this.plan.width;
-      this.plan = plan;
-      if (resized || !this.city.children.length) this.buildCity();
+      if (footprintChanged || !this.city.children.length) this.buildCity();
       this.buildTower();
       if (this.focused !== null && this.focused >= floors.length)
         this.focused = floors.length ? floors.length - 1 : null;
       this.applyFocus(false);
-    } else {
-      for (const f of floors) for (const a of f.agents) this.updateAgent(a);
+      return;
     }
+    // Same topology: update the rendered views in place (plates only change when their key does).
+    for (const f of floors) for (const a of f.agents) this.updateAgent(a);
+    this.dropOrphanBubbles();
+    this.flushPendingNotices();
   }
 
   /** Floor index to look into, or null for the whole tower. */
   focus(index: number | null): void {
+    if (this.disposed) return;
     this.focused = index !== null && index >= 0 && index < this.floors.length ? index : null;
     this.applyFocus(true);
   }
 
-  /** `fromId` walks to `toId` on its floor and says `text`. */
-  walk(fromId: string, toId: string, text: string): void {
-    const a = this.agents.get(fromId);
-    const b = this.agents.get(toId);
-    if (!a || !b || a === b) {
-      if (b) this.notice(b, text, 'Message');
-      return;
-    }
-    const path = route(a.slot, b.slot);
-    a.queue.push({ toId, text, phase: 'go', path, len: pathLength(path), dist: 0, until: 0 });
+  /**
+   * `fromId` walks to `toId` on its floor and says `text`. `key` (a message/task id) makes the
+   * call idempotent: replaying the same id while a floor is rebuilding never adds a second walk.
+   */
+  walk(fromId: string, toId: string, text: string, key?: string): void {
+    if (this.disposed) return;
+    const result = this.talks.walk(fromId, toId, text, key);
+    if (result === 'notice') this.notify(toId, text, 'Message');
+    // 'walk' when the floor is hidden only queues; it resumes when the floor is built.
   }
 
   /** A message from the user (or a task) arriving at an agent: a short note above its office. */
-  notify(toId: string, text: string, title = 'You'): void {
-    const b = this.agents.get(toId);
-    if (b) this.notice(b, text, title);
+  notify(toId: string, text: string, title = 'You', key?: string): void {
+    if (this.disposed || this.talks.remember(key)) return;
+    const place = this.talks.place(toId);
+    if (!place || place.status === 'exited') return;
+    const view = this.agents.get(toId);
+    if (view) {
+      this.notice(view, text, title);
+      return;
+    }
+    // Not rendered (hidden floor or between rebuilds): keep a short backlog, shown exactly once
+    // when the agent's floor appears.
+    const existing = this.pendingNotices.get(toId);
+    const pending = existing ?? [];
+    pending.push({ text, title });
+    if (pending.length > 3) pending.shift();
+    this.pendingNotices.set(toId, pending);
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.ro.disconnect();
@@ -248,24 +284,31 @@ export class BuildingScene {
     dom.removeEventListener('click', this.onClick);
     this.controls.dispose();
     this.clearInterior();
-    this.scene.traverse((o) => {
-      const m = o as THREE.Mesh;
-      if (m.geometry) m.geometry.dispose();
-      const mm = m.material as THREE.Material | THREE.Material[] | undefined;
-      for (const x of Array.isArray(mm) ? mm : mm ? [mm] : []) {
-        (x as THREE.MeshStandardMaterial).map?.dispose();
-        x.dispose();
-      }
-    });
-    disposeModels();
+    for (const c of [...this.city.children]) {
+      this.city.remove(c);
+      disposeTree(c);
+    }
+    for (const c of [...this.tower.children]) {
+      this.tower.remove(c);
+      disposeTree(c);
+    }
+    this.cars = [];
+    this.notices = [];
+    this.talks.clear();
+    this.pendingNotices.clear();
     this.renderer.dispose();
     dom.remove();
+    // Shared materials/geometries outlive one scene only while another scene still uses them.
+    releaseModels();
   }
 
   // ---------------------------------------------------------------- city
 
   private buildCity(): void {
-    for (const c of [...this.city.children]) this.city.remove(c);
+    for (const c of [...this.city.children]) {
+      this.city.remove(c);
+      disposeTree(c);
+    }
     this.cars = [];
     const { width, depth } = this.plan;
     const bw = width + 14; // block incl. sidewalk
@@ -421,9 +464,15 @@ export class BuildingScene {
 
   private buildTower(): void {
     this.clearInterior();
-    for (const g of this.exteriors) this.tower.remove(g);
+    for (const g of this.exteriors) {
+      this.tower.remove(g);
+      disposeTree(g);
+    }
     this.exteriors = [];
-    for (const c of [...this.crown.children]) this.crown.remove(c);
+    for (const c of [...this.crown.children]) {
+      this.crown.remove(c);
+      disposeTree(c);
+    }
     const { width, depth } = this.plan;
     // lobby with storefront glass, canopy and the building's sign
     const lobby = new THREE.Group();
@@ -466,21 +515,22 @@ export class BuildingScene {
     this.crown.add(box(0.35, 9, 0.35, mat('#d9dde3', { metal: 0.7, rough: 0.3 }), 0, top + 6.9, 0));
   }
 
+  /**
+   * Drops every render object of the focused floor, disposing the textures/materials/geometries
+   * they own (shared cached resources are skipped). Conversation state is deliberately untouched.
+   */
   private clearInterior(): void {
-    for (const a of this.agents.values()) {
-      if (a.plate) disposeSprite(a.plate);
-      if (a.marker) disposeSprite(a.marker);
-      for (const w of [a.walk, ...a.queue]) if (w?.bubble) disposeSprite(w.bubble);
-      a.screenTex.dispose();
-      a.screenMat.dispose();
-      a.floorMat.dispose();
-    }
-    for (const n of this.notices) disposeSprite(n.sprite);
+    // Notice sprites are children of the floor group: drop the references first so `disposeTree`
+    // is their single owner (disposing them here too would release them twice).
     this.notices = [];
+    for (const c of [...this.interior.children]) {
+      this.interior.remove(c);
+      disposeTree(c);
+    }
     this.agents.clear();
     this.pickables = [];
     this.hovered = null;
-    for (const c of [...this.interior.children]) this.interior.remove(c);
+    this.renderer.domElement.style.cursor = '';
   }
 
   private applyFocus(animate: boolean): void {
@@ -674,7 +724,7 @@ export class BuildingScene {
       p.group.position.set(slot.seat.x, y0, slot.seat.z);
       p.group.rotation.y = slot.facing;
       g.add(p.group);
-      const agent: Agent = {
+      const view: AgentView = {
         info,
         slot,
         person: p,
@@ -684,29 +734,34 @@ export class BuildingScene {
         plate: null,
         plateKey: '',
         marker: null,
-        queue: [],
-        walk: null,
+        bubble: null,
         phase: (hash(info.id) % 100) / 10,
         lookAt: null,
+        pending: this.pendingNotices.get(info.id) ?? [],
       };
-      this.agents.set(info.id, agent);
+      this.pendingNotices.delete(info.id);
+      this.agents.set(info.id, view);
       this.updateAgent(info);
     }
+
+    // Conversations that were in flight (or queued) are re-bound to the new geometry: paths
+    // are recomputed from the new slots, and a mid-conversation bubble is recreated exactly once.
+    this.talks.invalidatePaths(k);
+    this.rebindTalks();
+    this.flushPendingNotices();
   }
 
   private updateAgent(info: AgentInfo): void {
     const a = this.agents.get(info.id);
     if (!a) return;
     a.info = info;
+    this.talks.setStatus(info.id, info.status);
     const parent = a.person.group.parent;
     const y0 = 0.25;
     const key = `${info.name}|${info.task}|${info.status}|${info.lead}|${info.paused}`;
     if (key !== a.plateKey && parent) {
       a.plateKey = key;
-      if (a.plate) {
-        parent.remove(a.plate);
-        disposeSprite(a.plate);
-      }
+      this.dropPlate(a);
       const lines: { text: string; bold?: boolean; color?: string }[] = [
         { text: `${info.name}${info.lead ? '  ★ lead' : ''}`, bold: true },
       ];
@@ -718,11 +773,7 @@ export class BuildingScene {
       a.plate = labelSprite(lines, { dot: STATUS_DOT[info.status], scale: 0.85 });
       a.plate.position.set(a.slot.door.x, y0 + 2.7, a.slot.door.z);
       parent.add(a.plate);
-      if (a.marker) {
-        parent.remove(a.marker);
-        disposeSprite(a.marker);
-        a.marker = null;
-      }
+      this.dropMarker(a);
       if (info.status === 'waiting' || info.status === 'error') {
         a.marker = labelSprite([{ text: info.status === 'waiting' ? '!' : '×', bold: true, color: '#111' }], {
           bg: info.status === 'waiting' ? '#f5a524' : '#ef4444',
@@ -732,7 +783,8 @@ export class BuildingScene {
       }
     }
     const away = info.status === 'exited';
-    a.person.group.visible = !away || !!a.walk;
+    const walking = this.talks.countFor(info.id) > 0;
+    a.person.group.visible = !away || walking;
     const screen: Record<SessionStatus, string> = {
       starting: '#cfe0ff',
       working: '#ffffff',
@@ -745,9 +797,39 @@ export class BuildingScene {
     a.floorMat.color.set(away ? '#bdb8b0' : a.slot.index % 4 < 2 ? PALETTE.floorWood : PALETTE.carpet);
   }
 
-  private notice(b: Agent, text: string, title: string): void {
+  private dropPlate(a: AgentView): void {
+    if (!a.plate) return;
+    a.plate.parent?.remove(a.plate);
+    disposeSprite(a.plate);
+    a.plate = null;
+  }
+
+  private dropMarker(a: AgentView): void {
+    if (!a.marker) return;
+    a.marker.parent?.remove(a.marker);
+    disposeSprite(a.marker);
+    a.marker = null;
+  }
+
+  private dropBubble(a: AgentView): void {
+    if (!a.bubble) return;
+    a.bubble.parent?.remove(a.bubble);
+    disposeSprite(a.bubble);
+    a.bubble = null;
+  }
+
+  private notice(b: AgentView, text: string, title: string): void {
     const parent = b.person.group.parent;
     if (!parent) return;
+    // A floor can be rebuilt several times in a row; at most one user-note may hang above an
+    // office, or a burst of messages would stack bubbles on top of each other.
+    for (let i = this.notices.length - 1; i >= 0; i--) {
+      const n = this.notices[i]!;
+      if (n.owner !== b.info.id) continue;
+      n.sprite.parent?.remove(n.sprite);
+      disposeSprite(n.sprite);
+      this.notices.splice(i, 1);
+    }
     const sp = labelSprite(
       [
         { text: title, bold: true, color: '#9cc8ff' },
@@ -758,7 +840,67 @@ export class BuildingScene {
     sp.position.set(b.slot.desk.x, 0.25 + 3.1, b.slot.desk.z);
     sp.renderOrder = 12; // speech above name plates
     parent.add(sp);
-    this.notices.push({ sprite: sp, until: performance.now() + 5000 });
+    this.notices.push({ sprite: sp, until: performance.now() + 5000, owner: b.info.id });
+  }
+
+  private flushPendingNotices(): void {
+    for (const view of this.agents.values()) {
+      if (!view.pending.length) continue;
+      for (const n of view.pending.splice(0)) this.notice(view, n.text, n.title);
+    }
+  }
+
+  // ---------------------------------------------------------------- talks
+
+  /** Detach bubbles whose conversation is no longer talking (e.g. it just ended). */
+  private dropOrphanBubbles(): void {
+    for (const view of this.agents.values()) {
+      const talk = this.talks.talkFor(view.info.id);
+      if (view.bubble && (!talk || talk.phase !== 'talk')) this.dropBubble(view);
+    }
+  }
+
+  /** Re-attach in-flight conversations of the freshly built floor to its new geometry. */
+  private rebindTalks(): void {
+    for (const [id, view] of this.agents) {
+      const talk = this.talks.talkFor(id);
+      this.dropBubble(view);
+      view.lookAt = null;
+      if (!talk) continue;
+      const pose = this.talks.poseFor(id);
+      if (!pose) {
+        // The target is not on this floor anymore: end safely.
+        this.talks.abort(id);
+        continue;
+      }
+      view.person.group.position.set(pose.p.x, 0.25, pose.p.z);
+      view.person.group.rotation.y = pose.heading;
+      if (talk.phase === 'talk') {
+        this.talks.graceTalk(id, performance.now());
+        this.showBubble(view, talk.text, pose.p);
+        const heading = this.talks.talkHeading(id);
+        const host = this.agents.get(talk.toId);
+        if (host && heading !== null) host.lookAt = heading;
+      } else {
+        const host = this.agents.get(talk.toId);
+        if (host) host.lookAt = null;
+      }
+    }
+  }
+
+  private showBubble(view: AgentView, text: string, at: Pt): void {
+    if (view.bubble) return; // never stack: the view owns at most one speech bubble
+    const parent = view.person.group.parent;
+    if (!parent) return;
+    const sp = labelSprite([{ text: text.replace(/\s+/g, ' ').trim() }], {
+      tail: true,
+      maxChars: 46,
+      scale: 0.85,
+    });
+    sp.position.set(at.x, 0.25 + 2.2, at.z);
+    sp.renderOrder = 12; // speech above name plates
+    parent.add(sp);
+    view.bubble = sp;
   }
 
   // ---------------------------------------------------------------- animation
@@ -766,7 +908,7 @@ export class BuildingScene {
   private frame = (): void => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.frame);
-    if (document.hidden) return;
+    if (document.hidden) return; // keep the loop alive, but do not advance state
     const dt = Math.min(0.05, this.clock.getDelta());
     const now = performance.now();
     const t = now / 1000;
@@ -806,15 +948,33 @@ export class BuildingScene {
     this.renderer.render(this.scene, this.camera);
   };
 
-  private animateAgent(a: Agent, dt: number, t: number, now: number): void {
+  private animateAgent(a: AgentView, dt: number, t: number, now: number): void {
     const p = a.person;
     const st = a.info.status;
     const y0 = 0.25;
     if (st === 'working') a.screenTex.offset.y = (a.screenTex.offset.y + dt * 0.12) % 1;
 
-    if (!a.walk && a.queue.length && st !== 'exited') a.walk = a.queue.shift()!;
-    const w = a.walk;
-    if (!w) {
+    // Advance the logical conversation; the renderer only reacts to its transitions.
+    const events = this.talks.step(a.info.id, dt, now);
+    let walking = !!this.talks.talkFor(a.info.id);
+    for (const e of events) {
+      if (e.kind === 'talk') {
+        this.showBubble(a, this.talks.talkFor(a.info.id)?.text ?? '', e.at);
+        p.group.rotation.y = e.heading;
+        const host = this.agents.get(e.toId);
+        const heading = this.talks.talkHeading(a.info.id);
+        if (host && heading !== null) host.lookAt = heading;
+      } else if (e.kind === 'back' || e.kind === 'done' || e.kind === 'gone') {
+        this.dropBubble(a);
+        const talk = this.talks.talkFor(a.info.id);
+        const host = talk ? this.agents.get(talk.toId) : null;
+        if (host) host.lookAt = null;
+        if (e.kind === 'gone') walking = false;
+      }
+    }
+    walking = walking && !!this.talks.talkFor(a.info.id);
+
+    if (!walking) {
       // seated at the desk
       p.group.visible = st !== 'exited';
       p.group.position.set(a.slot.seat.x, y0, a.slot.seat.z);
@@ -831,72 +991,43 @@ export class BuildingScene {
           : -0.35;
       p.body.rotation.x = st === 'idle' ? -0.12 : 0;
       p.head.rotation.y = st === 'idle' ? Math.sin(t * 0.5 + a.phase) * 0.5 : 0;
-      if (a.marker) a.marker.position.set(a.slot.seat.x, y0 + 2.05 + Math.sin(t * 3) * 0.06, a.slot.seat.z);
+      if (a.marker) {
+        a.marker.visible = true;
+        a.marker.position.set(a.slot.seat.x, y0 + 2.05 + Math.sin(t * 3) * 0.06, a.slot.seat.z);
+      }
       return;
     }
 
+    const pose = this.talks.poseFor(a.info.id);
+    if (!pose) {
+      p.group.visible = st !== 'exited';
+      return;
+    }
     p.group.visible = true;
     if (a.marker) a.marker.visible = false;
-    if (w.phase === 'go' || w.phase === 'back') {
-      w.dist += dt * 1.8;
-      const at = along(w.path, w.dist);
-      p.group.position.set(at.p.x, y0, at.p.z);
-      p.group.rotation.y = at.heading;
-      p.body.position.y = Math.abs(Math.sin(w.dist * 3.4)) * 0.04;
-      const s = Math.sin(w.dist * 3.4);
+    p.group.position.set(pose.p.x, y0, pose.p.z);
+    p.group.rotation.y = pose.heading;
+    if (pose.walking) {
+      p.body.position.y = Math.abs(Math.sin(pose.dist * 3.4)) * 0.04;
+      const s = Math.sin(pose.dist * 3.4);
       p.legL.rotation.x = s * 0.55;
       p.legR.rotation.x = -s * 0.55;
       p.armL.rotation.x = -s * 0.45;
       p.armR.rotation.x = s * 0.45;
       p.body.rotation.x = 0;
-      if (at.done) {
-        if (w.phase === 'go') {
-          w.phase = 'talk';
-          w.until = now + 4800;
-          const host = this.agents.get(w.toId);
-          if (host) {
-            host.lookAt = Math.atan2(a.slot.seat.x - host.slot.seat.x, w.path[w.path.length - 1]!.z - host.slot.seat.z);
-            p.group.rotation.y = Math.atan2(host.slot.seat.x - at.p.x, host.slot.seat.z - at.p.z);
-          }
-          w.bubble = labelSprite([{ text: w.text.replace(/\s+/g, ' ').trim() }], {
-            tail: true,
-            maxChars: 46,
-            scale: 0.85,
-          });
-          w.bubble.position.set(at.p.x, y0 + 2.2, at.p.z);
-          w.bubble.renderOrder = 12; // speech above name plates
-          p.group.parent?.add(w.bubble);
-        } else {
-          a.walk = null;
-        }
-      }
-      return;
-    }
-    // talking at the other desk
-    p.body.position.y = 0;
-    p.legL.rotation.x = p.legR.rotation.x = 0;
-    p.armR.rotation.x = -0.6 + Math.sin(t * 6) * 0.35;
-    p.armL.rotation.x = -0.1;
-    if (now > w.until) {
-      if (w.bubble) {
-        w.bubble.parent?.remove(w.bubble);
-        disposeSprite(w.bubble);
-        w.bubble = undefined;
-      }
-      const host = this.agents.get(w.toId);
-      if (host) host.lookAt = null;
-      const back = [...w.path].reverse();
-      back[back.length - 1] = a.slot.seat;
-      w.path = back;
-      w.len = pathLength(back);
-      w.dist = 0;
-      w.phase = 'back';
+    } else {
+      // talking at the other desk
+      p.body.position.y = 0;
+      p.legL.rotation.x = p.legR.rotation.x = 0;
+      p.armR.rotation.x = -0.6 + Math.sin(t * 6) * 0.35;
+      p.armL.rotation.x = -0.1;
     }
   }
 
   // ---------------------------------------------------------------- input
 
   private resize(): void {
+    if (this.disposed) return;
     const w = this.el.clientWidth || 1;
     const h = this.el.clientHeight || 1;
     this.renderer.setSize(w, h, false);
@@ -907,6 +1038,13 @@ export class BuildingScene {
     this.camera.top = h / 2;
     this.camera.bottom = -h / 2;
     this.camera.updateProjectionMatrix();
+    // A wider/narrower window fits a different number of office columns. Re-flowing the plan
+    // rebuilds the tower (conversations resume on the new layout), so only do it when the count
+    // actually changed — not on every resize frame.
+    if (!this.floors.length) return;
+    const required = Math.max(2, ...this.floors.map((f) => colsFor(f.agents.length)));
+    const cols = colsForView(required, w);
+    if (cols !== this.plan.cols) this.setFloors(this.floors);
   }
 
   private hit(e: PointerEvent | MouseEvent): THREE.Intersection | null {
@@ -918,6 +1056,7 @@ export class BuildingScene {
   }
 
   private onMove = (e: PointerEvent): void => {
+    if (this.disposed) return;
     const h = this.hit(e);
     const dom = this.renderer.domElement;
     if (this.hovered) {
@@ -941,6 +1080,7 @@ export class BuildingScene {
   };
 
   private onClick = (e: MouseEvent): void => {
+    if (this.disposed) return;
     const h = this.hit(e);
     if (!h) return;
     if (this.focused === null) {

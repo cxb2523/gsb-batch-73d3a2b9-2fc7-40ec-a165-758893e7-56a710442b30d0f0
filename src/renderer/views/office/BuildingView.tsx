@@ -60,6 +60,10 @@ export function BuildingView() {
     return i >= 0 ? i : workspaces.length ? 0 : null;
   });
   const [picked, setPicked] = useState<string | null>(null);
+  // The scene is recreated on a project switch; these refs let the creation effect seed the
+  // fresh scene with the data already on screen (the other effects may not run in that commit).
+  const latest = useRef({ floors, floor });
+  latest.current = { floors, floor };
 
   // create the scene once per project
   useEffect(() => {
@@ -74,19 +78,49 @@ export function BuildingView() {
       project.name,
     );
     sceneRef.current = scene;
+    // Seed the fresh scene with the data that is already on screen, so a project switch never
+    // shows an empty tower (or the previous project's floor index) for a frame.
+    scene.setFloors(latest.current.floors);
+    scene.focus(latest.current.floor);
     return () => {
       scene.dispose();
-      sceneRef.current = null;
+      if (sceneRef.current === scene) sceneRef.current = null;
     };
   }, [project]);
 
   useEffect(() => sceneRef.current?.setFloors(floors), [floors, project]);
   useEffect(() => sceneRef.current?.focus(floor), [floor, project]);
+  // A workspace (floor) can disappear while it is focused (deleted session/workspace, project
+  // switch). Keep the selected index inside the new range so the scene and the panel agree.
+  useEffect(() => {
+    setFloor((k) => {
+      if (k === null) return k; // whole building
+      if (floors.length === 0) return null;
+      return k >= floors.length ? floors.length - 1 : k;
+    });
+  }, [floors]);
+  // Switching project changes what the floor indexes mean: follow the active workspace of the
+  // new project instead of keeping an index that pointed into the old project's tower.
+  const projectKey = project?.id;
+  const shownProject = useRef(projectKey);
+  useEffect(() => {
+    if (shownProject.current === undefined) shownProject.current = projectKey; // first render
+    if (shownProject.current === projectKey) return;
+    shownProject.current = projectKey;
+    const i = workspaces.findIndex((w) => w.id === activeWs);
+    setFloor(i >= 0 ? i : workspaces.length ? 0 : null);
+  }, [projectKey, workspaces, activeWs]);
+  // The picked agent's session can be closed while its card is open.
+  useEffect(() => {
+    setPicked((id) => (id && !allSessions.some((s) => s.id === id) ? null : id));
+  }, [allSessions]);
 
-  // Agent Teams traffic: animate new messages and tasks (history is not replayed).
+  // Agent Teams traffic: animate new messages and tasks (history is not replayed). Message/task
+  // ids are passed through so a floor rebuild or a burst of events can never animate the same
+  // conversation twice.
   useEffect(() => {
     const seen = new Set<string>();
-    const ready = new Set<string>();
+    const priming = new Map<string, Promise<void>>();
     const prime = async (wsId: string) => {
       const [msgs, tasks] = await Promise.all([
         invoke('team:messages', { workspaceId: wsId }).catch(() => []),
@@ -94,31 +128,47 @@ export function BuildingView() {
       ]);
       for (const m of msgs) seen.add(m.id);
       for (const t of tasks) seen.add(t.id);
-      ready.add(wsId);
     };
-    for (const w of workspaces) void prime(w.id);
-    return on('team:event', async ({ workspaceId, kind }) => {
-      if (!ready.has(workspaceId) || (kind !== 'message' && kind !== 'task')) return;
+    for (const w of workspaces) priming.set(w.id, prime(w.id));
+    let cancelled = false;
+    const off = on('team:event', async ({ workspaceId, kind }) => {
+      if (kind !== 'message' && kind !== 'task') return;
+      // Wait for this workspace's baseline so a message that arrives while we are still
+      // priming is animated once instead of being mistaken for history.
+      const baseline = priming.get(workspaceId);
+      if (!baseline) return;
+      await baseline;
+      // The view re-subscribed while this handler was waiting: let the fresh handler own it.
+      if (cancelled) return;
       const scene = sceneRef.current;
+      if (!scene) return;
       if (kind === 'message') {
         const msgs = await invoke('team:messages', { workspaceId }).catch(() => []);
+        if (cancelled) return;
+        // Only this workspace's own notes: `workspaceId` is the scope, and the scene dedupes by
+        // message id as a second line of defence.
         for (const m of msgs) {
-          if (seen.has(m.id)) continue;
+          if (seen.has(m.id) || m.workspaceId !== workspaceId) continue;
           seen.add(m.id);
-          if (m.from) scene?.walk(m.from, m.to, m.body);
-          else scene?.notify(m.to, m.body, 'You');
+          if (m.from) scene.walk(m.from, m.to, m.body, `msg:${m.id}`);
+          else scene.notify(m.to, m.body, 'You', `msg:${m.id}`);
         }
       } else {
         const tasks = await invoke('team:tasks', { workspaceId }).catch(() => []);
+        if (cancelled) return;
         for (const t of tasks) {
-          if (seen.has(t.id)) continue;
+          if (seen.has(t.id) || t.workspaceId !== workspaceId) continue;
           seen.add(t.id);
           if (!t.assignee) continue;
-          if (t.creator) scene?.walk(t.creator, t.assignee, `New task: ${t.title}`);
-          else scene?.notify(t.assignee, t.title, 'New task');
+          if (t.creator) scene.walk(t.creator, t.assignee, `New task: ${t.title}`, `task:${t.id}`);
+          else scene.notify(t.assignee, t.title, 'New task', `task:${t.id}`);
         }
       }
     });
+    return () => {
+      cancelled = true;
+      off();
+    };
   }, [workspaces]);
 
   const pickedSession: Session | undefined = allSessions.find((s) => s.id === picked);

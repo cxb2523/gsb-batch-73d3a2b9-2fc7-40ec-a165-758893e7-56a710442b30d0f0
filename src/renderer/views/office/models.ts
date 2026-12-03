@@ -2,7 +2,16 @@
 // canvas textures: no external assets.
 import * as THREE from 'three';
 
+// Shared resources are cached for the lifetime of the scene(s) that use them. They must never
+// be disposed while a rebuild is in progress: only `disposeModels()` (once the last user is
+// gone) may release them.
 const mats = new Map<string, THREE.MeshStandardMaterial>();
+let sharedMats = new WeakSet<THREE.Material>();
+let sharedGeos = new WeakSet<THREE.BufferGeometry>();
+let modelUsers = 0;
+
+/** Number of scenes currently relying on the shared cache (exported for tests/telemetry). */
+export const modelUserCount = (): number => modelUsers;
 
 /** Shared standard material per colour/finish (cached; disposed with disposeModels()). */
 export function mat(
@@ -20,15 +29,39 @@ export function mat(
       ...(o.opacity !== undefined && o.opacity < 1 ? { transparent: true, opacity: o.opacity, depthWrite: false } : {}),
     });
     mats.set(key, m);
+    sharedMats.add(m);
   }
   return m;
+}
+
+/** True for the cached materials returned by `mat()`. Such materials are shared by many meshes. */
+export function isSharedMaterial(m: THREE.Material | undefined): boolean {
+  return !!m && sharedMats.has(m);
+}
+
+/** True for the cached geometries returned by `box()`. Such geometries are shared by many meshes. */
+export function isSharedGeometry(g: THREE.BufferGeometry | undefined): boolean {
+  return !!g && sharedGeos.has(g);
+}
+
+/** Register a scene (or another user) that relies on the shared model cache. */
+export function acquireModels(): void {
+  modelUsers += 1;
+}
+
+/** Drop a reference to the shared model cache; the last user disposes it. */
+export function releaseModels(): void {
+  modelUsers = Math.max(0, modelUsers - 1);
+  if (modelUsers === 0) disposeModels();
 }
 
 export function disposeModels(): void {
   for (const m of mats.values()) m.dispose();
   mats.clear();
+  sharedMats = new WeakSet();
   for (const g of geos.values()) g.dispose();
   geos.clear();
+  sharedGeos = new WeakSet();
 }
 
 const geos = new Map<string, THREE.BufferGeometry>();
@@ -38,8 +71,37 @@ function boxGeo(w: number, h: number, d: number): THREE.BufferGeometry {
   if (!g) {
     g = new THREE.BoxGeometry(w, h, d);
     geos.set(k, g);
+    sharedGeos.add(g);
   }
   return g;
+}
+
+/**
+ * Dispose the resources owned by a detached/replaced subtree. Shared cached materials and
+ * geometries are left alone (they are still used by other floors/objects), and textures are
+ * released together with the material that references them. Each resource is disposed once,
+ * even if several meshes share it.
+ */
+export function disposeTree(root: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    // Sprites reuse a single module-level quad geometry; it must never be disposed.
+    if (mesh.geometry && !(o as { isSprite?: boolean }).isSprite && !isSharedGeometry(mesh.geometry))
+      geometries.add(mesh.geometry);
+    const mm = mesh.material;
+    for (const m of Array.isArray(mm) ? mm : mm ? [mm] : []) if (!isSharedMaterial(m)) materials.add(m);
+  });
+  for (const m of materials) {
+    const std = m as THREE.MeshStandardMaterial;
+    for (const t of [std.map, std.emissiveMap, std.normalMap, std.roughnessMap, std.metalnessMap, std.alphaMap])
+      if (t) textures.add(t);
+    m.dispose();
+  }
+  for (const t of textures) t.dispose();
+  for (const g of geometries) g.dispose();
 }
 
 /** A box resting on y=0 at (x, z) (centre), casting and receiving shadows. */

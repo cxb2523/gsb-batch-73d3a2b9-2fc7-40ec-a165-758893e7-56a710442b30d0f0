@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { along, colsFor, CORRIDOR, floorPlan, hash, pathLength, route } from './layout';
+import { along, colsFor, colsForView, CORRIDOR, floorPlan, hash, pathLength, route } from './layout';
 
 describe('office layout', () => {
   it('sizes floors for the number of agents', () => {
@@ -9,6 +9,15 @@ describe('office layout', () => {
     const plan = floorPlan(3);
     expect(plan.offices).toHaveLength(6);
     expect(plan.width).toBeGreaterThan(plan.depth);
+  });
+
+  it('adds columns on a wide viewport but never drops below the agents need', () => {
+    expect(colsForView(2, 900)).toBe(2); // narrow window: keep the minimum
+    const wide = colsForView(2, 2400);
+    expect(wide).toBeGreaterThan(2); // wide window: spread the offices out
+    expect(wide).toBeLessThanOrEqual(4);
+    // A crowded floor always keeps room for its agents, however narrow the window.
+    for (const w of [320, 800, 1400, 2400]) expect(colsForView(4, w)).toBeGreaterThanOrEqual(4);
   });
 
   it('puts offices on both sides of the corridor, inside the floor', () => {

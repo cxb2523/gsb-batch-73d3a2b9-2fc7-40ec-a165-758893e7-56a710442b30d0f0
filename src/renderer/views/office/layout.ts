@@ -47,6 +47,24 @@ export interface FloorPlan {
 /** Number of office columns needed for `n` agents (at least 2 columns, 4 offices). */
 export const colsFor = (n: number): number => Math.max(2, Math.ceil(n / 2));
 
+/** Space the floor panel on the right takes from the view, in pixels. */
+export const FLOOR_PANEL_PX = 280;
+/** Roughly how many screen pixels a metre should get on a focused floor. */
+export const FLOOR_PX_PER_M = 46;
+/** A wider window may spread the offices out by at most this many extra columns. */
+const SPREAD_COLS = 2;
+
+/**
+ * Columns for the current viewport. Never fewer than the layout requires (so every agent keeps
+ * an office), but a wide window spreads offices out and a narrow one pulls them back in. A
+ * change here re-flows the floor plan, which is why the scene treats it as a rebuild.
+ */
+export function colsForView(required: number, viewWidth: number): number {
+  const avail = Math.max(320, viewWidth - FLOOR_PANEL_PX);
+  const fits = Math.floor((avail / FLOOR_PX_PER_M - LOUNGE_W - CORE_W) / OFFICE_W);
+  return Math.max(required, Math.min(required + SPREAD_COLS, Math.max(2, fits)));
+}
+
 /** The plan for a floor with room for `cols` office columns. */
 export function floorPlan(cols: number): FloorPlan {
   const width = LOUNGE_W + cols * OFFICE_W + CORE_W;

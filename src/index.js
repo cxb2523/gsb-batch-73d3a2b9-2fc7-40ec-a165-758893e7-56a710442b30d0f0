@@ -50,10 +50,34 @@
       this.canvas_ = canvas;
       this.emglv_ = emglvis();
       this.emsetup_ = false;
+      this.vis_loop_started_ = false;
       this.setupCanvas(width, height);
       this.new_stream_callbacks = [];
       // could also have an update_stream_callbacks
-      // this.update_stream_callbacks = [];
+      // this.update_stream_callbacks = []
+
+      // Serializes every operation that touches the renderer or the screen
+      // buffer. The emscripten module (and therefore the renderer) resolves
+      // asynchronously and all screen captures share one native buffer, so
+      // concurrent setSize/display/screenshot calls have to run one at a
+      // time, otherwise a capture taken while a resize is in flight can mix a
+      // canvas of one size with a renderer (and buffer) of another.
+      this.queue_tail_ = Promise.resolve();
+    }
+
+    // Run `task` after every previously enqueued task has settled. Rejections
+    // do not break the chain so a failed task cannot wedge every later call.
+    enqueue(task) {
+      const safe_task = () => Promise.resolve().then(task);
+      const run = this.queue_tail_.then(
+        safe_task,
+        // swallow the previous task's error, it is reported via its own
+        // returned promise; this only keeps the chain alive
+        safe_task
+      );
+      // keep the chain itself from becoming an unhandled rejection
+      this.queue_tail_ = run.catch(() => {});
+      return run;
     }
 
     setCanvasSize(width, height) {
@@ -74,9 +98,16 @@
     }
 
     async setSize(width, height) {
+      return this.enqueue(() => this._setSizeLocked(width, height));
+    }
+
+    // Only valid while holding the operation queue: updates logical size,
+    // canvas backing store (with devicePixelRatio) and renderer size
+    // together, so the three can never be observed out of sync.
+    async _setSizeLocked(width, height) {
       this.setCanvasSize(width, height);
       var g = await this.emglv_;
-      g.resizeWindow(width, height);
+      await g.resizeWindow(width, height);
       g.sendExposeEvent();
     }
 
@@ -109,6 +140,7 @@
       if (this.emsetup_) {
         return;
       }
+      this.emsetup_ = true;
       g.setKeyboardListeningElementId(this.div_.id);
       g.setCanvasId(this.canvas_.id);
       g.canvas = this.canvas_;
@@ -116,10 +148,10 @@
 
     // only callable from resolved emglvis
     _startVis(g) {
-      if (this.emsetup_) {
+      if (this.vis_loop_started_) {
         return;
       }
-      this.emsetup_ = true;
+      this.vis_loop_started_ = true;
       console.log("starting visualization loop");
       // needed again here... do we delete the SdlWindow somewhere in startVisualization?
       g.setCanvasId(this.canvas_.id);
@@ -151,6 +183,11 @@
     }
 
     async display(data) {
+      return this.enqueue(() => this._displayLocked(data));
+    }
+
+    // Only valid while holding the operation queue.
+    async _displayLocked(data) {
       var g = await this.emglv_;
       this._setupEmGlvis(g);
 
@@ -162,24 +199,27 @@
       );
 
       // make sure the renderer has the desired size even when some data
-      // streams command it to change it, which is overriden here
-      await this.setSize(
-        this.logical_width_,
-        this.logical_height_
-      );
+      // streams command it to change it, which is overriden here. Re-runs
+      // therefore always leave logical size, canvas size and renderer size
+      // agreeing on the current (possibly changed in the meantime) size.
+      await this._setSizeLocked(this.logical_width_, this.logical_height_);
 
       this.new_stream_callbacks.forEach((f) => f(this));
       this._startVis(g);
     }
 
     async update(data) {
+      return this.enqueue(() => this._updateLocked(data));
+    }
+
+    // Only valid while holding the operation queue.
+    async _updateLocked(data) {
       if (!this.emsetup_) {
-        this.display(data);
-        return;
+        return this._displayLocked(data);
       }
       if ((await this._display(data, true)) != 0) {
         console.log("unable to update stream, starting a new one");
-        this.display(data);
+        return this._displayLocked(data);
       } else {
         console.log("updated stream");
       }
@@ -196,13 +236,17 @@
       } else {
         throw "unsupported type";
       }
-      var g = await this.emglv_;
-      g.processKey(key_code, ctrl, shift, alt);
+      return this.enqueue(async () => {
+        var g = await this.emglv_;
+        g.processKey(key_code, ctrl, shift, alt);
+      });
     }
 
     async sendKeyStr(keys) {
-      var g = await this.emglv_;
-      g.processKeys(keys);
+      return this.enqueue(async () => {
+        var g = await this.emglv_;
+        g.processKeys(keys);
+      });
     }
 
     async loadUrl(url) {
@@ -241,21 +285,43 @@
       return g.getHelpString();
     }
 
-    // NOTE: the resulting data is just a view and the view will be invalid
-    // after subsequent aclls to `getScreenBuffer` or `getPNGURL` since they
-    // all use the same underlying buffer
+    // NOTE: the returned view shares the native screen buffer and the view
+    // will be invalid (its contents overwritten) after subsequent calls to
+    // `getScreenBuffer` or `getPNGURL` since they all use the same underlying
+    // buffer. Callers that need to keep a frame must copy the bytes, or use
+    // `getScreenBufferAsCanvas` which returns an independent copy. Calls are
+    // serialized so the buffer always matches the current canvas size.
     async getScreenBuffer(flip_y = false) {
+      return this.enqueue(() => this._getScreenBufferLocked(flip_y));
+    }
+
+    async _getScreenBufferLocked(flip_y) {
       var g = await this.emglv_;
       return g.getScreenBuffer(flip_y);
     }
 
     async getScreenBufferAsCanvas() {
-      let data = await this.getScreenBuffer(true);
-      // idk why we need this but the `ImageData` ctor complains
-      // when a Uint8Array is passed
-      let clamped_data = new Uint8ClampedArray(data);
+      return this.enqueue(() => this._getScreenBufferAsCanvasLocked());
+    }
+
+    // Only valid while holding the operation queue. The returned canvas owns
+    // an independent copy of the frame: later screenshots overwrite the
+    // shared native buffer, but they cannot touch the ImageData baked into
+    // this canvas.
+    async _getScreenBufferAsCanvasLocked() {
+      let data = await this._getScreenBufferLocked(true);
       const w = this.canvas_.width;
       const h = this.canvas_.height;
+      const expected = w * h * 4;
+      if (data.length !== expected) {
+        throw (
+          `screen buffer size ${data.length} does not match canvas size ` +
+          `${w}x${h} (expected ${expected} bytes)`
+        );
+      }
+      // copy the bytes into a fresh buffer; `data` is only a view onto the
+      // shared native screen buffer and is overwritten by the next capture
+      let clamped_data = new Uint8ClampedArray(data);
       let imdata = new ImageData(clamped_data, w, h);
       let can = document.createElement("canvas");
       can.width = w;
@@ -266,10 +332,16 @@
     }
 
     async getPNGAsB64() {
+      return this.enqueue(() => this._getPNGAsB64Locked());
+    }
+
+    // Only valid while holding the operation queue, so the encoded frame is
+    // always the current frame at the current size.
+    async _getPNGAsB64Locked() {
       let g = await this.emglv_;
       const data = g.getPNGByteArray();
-      if (data === null) {
-        throw "png data is null";
+      if (data === null || data.length === 0) {
+        throw "png data is empty: no frame has been rendered yet";
       }
       return btoa(
         data.reduce(function (data, byte) {

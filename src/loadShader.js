@@ -4,74 +4,60 @@ import { readFileSync } from 'fs';
 import { platform } from 'os';
 
 /**
- * @name recursiveChunk
- * @type {string}
- * 
- * @description Shader chunk path
- * that caused a recursion error
+ * @typedef {Object} ShaderTrackingContext
+ * @description Isolated dependency-tracking state for a single
+ * `loadShader` call. Every transform gets its own context so that
+ * recursion and duplicated-import detection only ever see the
+ * dependency graph of the entry shader being transformed.
+ *
+ * @property {Set<string>} allChunks
+ *   Lowercased (on Windows) POSIX paths of every chunk already
+ *   visited while collecting this entry's dependency graph.
+ *
+ * @property {Map<string, string[]>} dependentChunks
+ *   Map of shaders that import other chunks:
+ *   - Key: shader POSIX path that uses other chunks as dependencies
+ *   - Value: resolved chunk POSIX paths included within the shader
+ *
+ * @property {Map<string, string[]>} duplicatedChunks
+ *   Map of duplicated shader imports, keyed by the caller path,
+ *   used by warning messages.
+ *
+ * @property {string} recursiveChunk
+ *   Path of the chunk that closed a recursion loop; empty when
+ *   no recursion was detected.
  */
-let recursiveChunk = '';
-
-/**
- * @const
- * @name allChunks
- * @type {readonly Set<string>}
- * 
- * @description List of all shader chunks,
- * it's used to track included files
- */
-const allChunks = new Set();
-
-/**
- * @const
- * @name dependentChunks
- * @type {readonly Map<string, string[]>}
- * 
- * @description Map of shaders that import other chunks, it's
- * used to track included files in order to avoid recursion
- * - Key: shader path that uses other chunks as dependencies
- * - Value: list of chunk paths included within the shader
- */
-const dependentChunks = new Map();
-
-/**
- * @const
- * @name duplicatedChunks
- * @type {readonly Map<string, string[]>}
- * 
- * @description Map of duplicated shader
- * imports, used by warning messages
- */
-const duplicatedChunks = new Map();
 
 /**
  * @function
- * @name resetSavedChunks
- * @description Clears all lists of saved chunks
- * and resets "recursiveChunk" path to empty
- * 
- * @returns {string} Copy of "recursiveChunk" path
+ * @name createTrackingContext
+ * @description Creates a fresh, per-transform tracking context.
+ * The context is owned by a single `loadShader` invocation and is
+ * never shared with (or cleared by) any other concurrent transform.
+ *
+ * @returns {ShaderTrackingContext} New isolated tracking context
  */
-function resetSavedChunks () {
-  const chunk = recursiveChunk;
-  duplicatedChunks.clear();
-  dependentChunks.clear();
-
-  recursiveChunk = '';
-  allChunks.clear();
-  return chunk;
+function createTrackingContext () {
+  return {
+    allChunks: new Set(),
+    dependentChunks: new Map(),
+    duplicatedChunks: new Map(),
+    recursiveChunk: ''
+  };
 }
 
 /**
  * @function
  * @name getRecursionCaller
  * @description Gets last chunk that caused a
- * recursion error from the "dependentChunks" list
- * 
+ * recursion error from the context's "dependentChunks" list
+ *
+ * @param {ShaderTrackingContext} context This transform's tracking context
+ *
  * @returns {string} Chunk path that started a recursion
  */
-function getRecursionCaller () {
-  const dependencies = [...dependentChunks.keys()];
+function getRecursionCaller (context) {
+  const dependencies = [...context.dependentChunks.keys()];
   return dependencies[dependencies.length - 1];
 }
 
@@ -79,20 +65,21 @@ function getRecursionCaller () {
  * @function
  * @name checkDuplicatedImports
  * @description Checks if shader chunk was already included
- * and adds it to the "duplicatedChunks" list if yes
- * 
+ * and adds it to the context's "duplicatedChunks" list if yes
+ *
+ * @param {ShaderTrackingContext} context This transform's tracking context
  * @param {string} path Shader's absolute path
- * 
+ *
  * @throws {Warning} If shader chunk was already included
  */
-function checkDuplicatedImports (path) {
-  const caller = getRecursionCaller();
+function checkDuplicatedImports (context, path) {
+  const caller = getRecursionCaller(context);
 
-  const chunks = duplicatedChunks.get(caller) ?? [];
+  const chunks = context.duplicatedChunks.get(caller) ?? [];
   if (chunks.includes(path)) return;
 
   chunks.push(path);
-  duplicatedChunks.set(caller, chunks);
+  context.duplicatedChunks.set(caller, chunks);
 
   emitWarning(`'${path}' was included multiple times.`, {
     code: 'vite-plugin-glsl',
@@ -109,11 +96,11 @@ function checkDuplicatedImports (path) {
  * Triple-slash comments are meant to be preserved,
  * but to avoid errors, they will be removed anyway
  * when containing import keywords or block comments
- * 
+ *
  * @param {string}  source  Shader's source code
  * @param {RegExp}  pattern RegExp to import chunks
  * @param {boolean} triple  Remove triple slash comments
- * 
+ *
  * @returns {string} Shader's source code without comments
  */
 function removeSourceComments (source, pattern, triple = false) {
@@ -176,22 +163,23 @@ function removeSourceComments (source, pattern, triple = false) {
  * @description Checks if shader dependencies
  * have caused a recursion error or warning
  * ignoring duplicate chunks if required
- * 
+ *
+ * @param {ShaderTrackingContext} context This transform's tracking context
  * @param {string}  path    Shader's absolute path
  * @param {string}  lowPath Shader's lowercase path
  * @param {boolean} warn    Check already included chunks
  * @param {boolean} ignore  Ignore already included chunks
- * 
+ *
  * @returns {boolean | null} Import recursion has occurred
  * or chunk was ignored because of `ignore` argument
  */
-function checkRecursiveImports (path, lowPath, warn, ignore) {
-  if (allChunks.has(lowPath)) {
+function checkRecursiveImports (context, path, lowPath, warn, ignore) {
+  if (context.allChunks.has(lowPath)) {
     if (ignore) return null;
-    warn && checkDuplicatedImports(path);
+    warn && checkDuplicatedImports(context, path);
   }
 
-  return checkIncludedDependencies(path, path);
+  return checkIncludedDependencies(context, path, path);
 }
 
 /**
@@ -199,23 +187,24 @@ function checkRecursiveImports (path, lowPath, warn, ignore) {
  * @name checkIncludedDependencies
  * @description Checks if included
  * chunks caused a recursion error
- * 
+ *
+ * @param {ShaderTrackingContext} context This transform's tracking context
  * @param {string} path Current chunk absolute path
  * @param {string} root Main shader path that imports chunks
- * 
+ *
  * @returns {boolean} Included chunk started a recursion
  */
-function checkIncludedDependencies (path, root) {
-  const dependencies = dependentChunks.get(path);
+function checkIncludedDependencies (context, path, root) {
+  const dependencies = context.dependentChunks.get(path);
   let recursiveDependency = false;
 
   if (dependencies?.includes(root)) {
-    recursiveChunk = root;
+    context.recursiveChunk = root;
     return true;
   }
 
   dependencies?.forEach(dependency => recursiveDependency ||=
-    checkIncludedDependencies(dependency, root)
+    checkIncludedDependencies(context, dependency, root)
   );
 
   return recursiveDependency;
@@ -226,10 +215,10 @@ function checkIncludedDependencies (path, root) {
  * @name minifyShader
  * @description Minifies shader source code by
  * removing unnecessary whitespace and empty lines
- * 
+ *
  * @param {string}  shader  Shader code with included chunks
  * @param {boolean} newLine Flag to require a new line for the code
- * 
+ *
  * @returns {string} Minified shader's source code
  */
 export function minifyShader (shader, newLine = false) {
@@ -267,37 +256,39 @@ export function minifyShader (shader, newLine = false) {
  * @name loadChunks
  * @description Includes shader's dependencies
  * and removes comments from the source code
- * 
+ *
  * @param {string}  source  Shader's source code
  * @param {string}  path    Shader's absolute path
  * @param {RegExp}  pattern RegExp to import chunks
  * @param {Options} options Shader loading config object
- * 
+ * @param {ShaderTrackingContext} context This transform's tracking context
+ *
  * @throws {Error} If shader chunks started a recursion loop
- * 
+ *
  * @returns {string} Shader's source code without external chunks
  */
-function loadChunks (source, path, pattern, options) {
+function loadChunks (source, path, pattern, options, context) {
   const unixPath = path.split(sep).join(posix.sep);
 
   const chunkPath = platform() === 'win32' &&
     unixPath.toLowerCase() || unixPath;
 
   const recursion = checkRecursiveImports(
+    context,
     unixPath, chunkPath,
     options.warnDuplicatedImports,
     options.removeDuplicatedImports
   );
 
-  if (recursion) return recursiveChunk;
+  if (recursion) return context.recursiveChunk;
   else if (recursion === null) return '';
 
   source = removeSourceComments(source, pattern);
   let directory = dirname(unixPath);
-  allChunks.add(chunkPath);
+  context.allChunks.add(chunkPath);
 
   if (pattern.test(source)) {
-    dependentChunks.set(unixPath, []);
+    context.dependentChunks.set(unixPath, []);
     const currentDirectory = directory;
     const ext = options.defaultExtension;
 
@@ -321,18 +312,23 @@ function loadChunks (source, path, pattern, options) {
       if (!extname(shader)) shader = `${shader}.${ext}`;
 
       const shaderPath = shader.split(sep).join(posix.sep);
-      dependentChunks.get(unixPath)?.push(shaderPath);
+      context.dependentChunks.get(unixPath)?.push(shaderPath);
 
       return loadChunks(
         readFileSync(shader, 'utf8'),
-        shader, pattern, options
+        shader, pattern, options, context
       );
     });
   }
 
-  if (recursiveChunk) {
-    const caller = getRecursionCaller();
-    const recursiveChunk = resetSavedChunks();
+  if (context.recursiveChunk) {
+    const caller = getRecursionCaller(context);
+    const recursiveChunk = context.recursiveChunk;
+
+    // The context is private to this `loadShader` call and is discarded
+    // together with the rejected transform, so no state can leak into
+    // any subsequent conversion.
+    context.recursiveChunk = '';
 
     throw new Error(
       `Recursion detected when importing "${recursiveChunk}" in "${caller}".`
@@ -347,14 +343,14 @@ function loadChunks (source, path, pattern, options) {
  * @name loadShader
  * @description Iterates through all external chunks, includes them
  * into the shader's source code and optionally minifies the output
- * 
+ *
  * @typedef {import('./types').LoadingOptions} Options
  * @typedef {import('./types').LoadingOutput} Output
- * 
+ *
  * @param {string}  source  Shader's source code
  * @param {string}  shader  Shader's absolute path
  * @param {Options} options Configuration object to define:
- * 
+ *
  *  - Shader suffix to use when no extension is specified
  *  - Warn if the same chunk was imported multiple times
  *  - Automatically remove an already imported chunk
@@ -362,7 +358,7 @@ function loadChunks (source, path, pattern, options) {
  *  - Keywords used to import shader chunks
  *  - Directory for root imports
  *  - Minify output shader code
- * 
+ *
  * @returns {Promise<Output>} Loaded, parsed (and minified)
  * shader output and Map of shaders that import other chunks
  */
@@ -371,9 +367,12 @@ export default async function (source, shader, options) {
     options.importKeywords.join('|')
   })(\s+([^\s<>]+));?`, 'gi');
 
-  resetSavedChunks();
+  // Each call owns a fresh tracking context: concurrent transforms
+  // (e.g. several shader entries open in the Vite dev server) never
+  // share recursion / duplicate state or dependency maps.
+  const context = createTrackingContext();
 
-  let outputShader = loadChunks(source, shader, pattern, options);
+  let outputShader = loadChunks(source, shader, pattern, options, context);
 
   options.minify && (outputShader = minifyShader(
     removeSourceComments(outputShader, pattern, true))
@@ -381,5 +380,5 @@ export default async function (source, shader, options) {
 
   outputShader = await options.onComplete?.(outputShader, shader) ?? outputShader;
 
-  return { dependentChunks, outputShader };
+  return { dependentChunks: context.dependentChunks, outputShader };
 }

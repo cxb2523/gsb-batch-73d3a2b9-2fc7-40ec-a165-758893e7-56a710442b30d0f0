@@ -98,8 +98,19 @@ export default async function ({
           root
         });
 
-        watch && !prod && Array.from(dependentChunks.values())
-          .flat().forEach(chunk => this.addWatchFile(chunk));
+        // Register watch files strictly from THIS transform's
+        // dependency graph. `dependentChunks` is a per-call Map owned
+        // by this `loadShader` invocation, so concurrent entries and
+        // repeated re-transforms can never register each other's
+        // chunks or stale dependencies.
+        if (watch && !prod) {
+          const watchFiles = new Set(
+            Array.from(dependentChunks.values()).flat()
+          );
+
+          for (const chunk of watchFiles)
+            this.addWatchFile(chunk);
+        }
 
         return await (oxc
           ? Vite.transformWithOxc(`export default ${JSON.stringify(outputShader)};`, shader, { sourcemap })

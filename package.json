@@ -60,7 +60,8 @@
     "webgpu-shaders"
   ],
   "scripts": {
-    "test": "vite"
+    "test": "vite",
+    "test:unit": "node --test test/concurrency/loadShader.test.js test/concurrency/plugin.watch.test.js"
   },
   "peerDependencies": {
     "vite": ">= 3.x",

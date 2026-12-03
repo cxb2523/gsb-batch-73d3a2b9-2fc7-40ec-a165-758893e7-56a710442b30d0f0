@@ -30,24 +30,91 @@ export interface GridSceneProps {
   className?: string;
 }
 
+/**
+ * Every parameter the render loop needs. The component keeps the latest
+ * snapshot in {@link GridScene.paramsRef} and the loop reads it on each frame,
+ * so slider drags and preset switches are hot-updates: the canvas, the
+ * ResizeObserver and the requestAnimationFrame loop are created exactly once
+ * per mount and never rebuilt because a prop changed.
+ */
+interface GridSceneParams {
+  horizon: number;
+  gap: number;
+  columns: number;
+  rows: number;
+  lineColor: string;
+  glowColor: string;
+  bgColor: string;
+  speed: number;
+  opacity: number;
+  lineWidth: number;
+  showCeiling: boolean;
+  showFloor: boolean;
+}
+
+const DEFAULT_PARAMS: GridSceneParams = {
+  horizon: 0.5,
+  gap: 0.08,
+  columns: 24,
+  rows: 18,
+  lineColor: "#00f3ff",
+  glowColor: "#00f3ff",
+  bgColor: "#050505",
+  speed: 0.6,
+  opacity: 0.85,
+  lineWidth: 1,
+  showCeiling: true,
+  showFloor: true,
+};
+
 export function GridScene({
-  horizon = 0.5,
-  gap = 0.08,
-  columns = 24,
-  rows = 18,
-  lineColor = "#00f3ff",
-  glowColor = "#00f3ff",
-  bgColor = "#050505",
-  speed = 0.6,
-  opacity = 0.85,
-  lineWidth = 1,
-  showCeiling = true,
-  showFloor = true,
+  horizon = DEFAULT_PARAMS.horizon,
+  gap = DEFAULT_PARAMS.gap,
+  columns = DEFAULT_PARAMS.columns,
+  rows = DEFAULT_PARAMS.rows,
+  lineColor = DEFAULT_PARAMS.lineColor,
+  glowColor = DEFAULT_PARAMS.glowColor,
+  bgColor = DEFAULT_PARAMS.bgColor,
+  speed = DEFAULT_PARAMS.speed,
+  opacity = DEFAULT_PARAMS.opacity,
+  lineWidth = DEFAULT_PARAMS.lineWidth,
+  showCeiling = DEFAULT_PARAMS.showCeiling,
+  showFloor = DEFAULT_PARAMS.showFloor,
   className,
 }: GridSceneProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  /**
+   * Scroll phase, owned by the single long-lived loop. It is only ever
+   * advanced (`offsetRef.current += ...`) and is never reset when props change,
+   * so dragging a slider or applying a preset keeps the animation continuous
+   * instead of jumping back to the start.
+   */
   const offsetRef = useRef(0);
   const rafRef = useRef<number>(0);
+
+  // Latest props for the loop. Synced after every commit via an effect with
+  // no dependency array, so the single mount-once loop reads fresh values on
+  // its next frame while the loop effect itself never re-runs. Writing the ref
+  // inside an effect (rather than during render) keeps render pure and complies
+  // with the react-hooks/refs rule.
+  const paramsRef = useRef<GridSceneParams>(DEFAULT_PARAMS);
+  useEffect(() => {
+    paramsRef.current = {
+      horizon,
+      gap,
+      columns,
+      rows,
+      lineColor,
+      glowColor,
+      bgColor,
+      speed,
+      opacity,
+      lineWidth,
+      showCeiling,
+      showFloor,
+    };
+  });
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -59,40 +126,65 @@ export function GridScene({
     let height = 0;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-    const resize = (w: number, h: number) => {
-      width = w;
-      height = h;
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
+    /**
+     * Size reconfiguration only: updates the backing store and the DPR
+     * transform. It never cancels/restarts the animation loop.
+     */
+    const resizeCanvas = (w: number, h: number) => {
+      width = Math.max(0, w);
+      height = Math.max(0, h);
+      const pixelWidth = Math.round(width * dpr);
+      const pixelHeight = Math.round(height * dpr);
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
 
-    const ro = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      const { width: w, height: h } = entry.contentRect;
-      resize(w, h);
+    // Synchronous first size; the ResizeObserver below delivers the real one
+    // (and every later change) once layout is available.
+    resizeCanvas(canvas.clientWidth, canvas.clientHeight);
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) resizeCanvas(rect.width, rect.height);
     });
-    ro.observe(canvas);
+    resizeObserver.observe(canvas);
+
+    // Window-level fallback for viewport/orientation changes that do not alter
+    // the observed content box. Removed on cleanup together with the observer.
+    const handleWindowResize = () => {
+      resizeCanvas(canvas.clientWidth, canvas.clientHeight);
+    };
+    window.addEventListener("resize", handleWindowResize);
 
     /**
      * Draw a single perspective plane.
-     * @param edgeY   - Pixel Y where the plane's near edge starts (gap boundary)
-     * @param vanishY - Pixel Y where perspective lines converge (horizon centre)
-     * @param isFloor - true = lines fan downward; false = fan upward
+     * @param p         - Live parameters read from the ref for this frame
+     * @param edgeY     - Pixel Y where the plane's near edge starts (gap boundary)
+     * @param vanishY   - Pixel Y where perspective lines converge (horizon centre)
+     * @param isFloor   - true = lines fan downward; false = fan upward
      */
-    const drawPlane = (edgeY: number, vanishY: number, isFloor: boolean) => {
+    const drawPlane = (
+      p: GridSceneParams,
+      edgeY: number,
+      vanishY: number,
+      isFloor: boolean,
+    ) => {
+      const { columns: colCount, rows: rowCount, lineColor: color, glowColor: glow, opacity: alpha, lineWidth: lw } =
+        p;
+
       const centerX = width / 2;
       const spread = width * 2;
-      const bottomStep = spread / columns;
+      const bottomStep = spread / colCount;
       const topSpread = width;
-      const topStep = topSpread / columns;
+      const topStep = topSpread / colCount;
       const yFar = isFloor ? height : 0;
       const planeHeight = isFloor ? height - edgeY : edgeY;
 
       // ── Vertical lines ────────────────────────────────────────────────────
       // Each line gets a gradient stroke: transparent at edgeY (near gap),
       // opaque at the far screen edge.
-      for (let i = -columns / 2; i <= columns / 2; i++) {
+      for (let i = -colCount / 2; i <= colCount / 2; i++) {
         const xVanish = centerX + i * topStep;
         const xEdge = centerX + i * bottomStep;
 
@@ -102,13 +194,13 @@ export function GridScene({
 
         // Gradient: transparent at edgeY → opaque at yFar
         const grad = ctx.createLinearGradient(0, edgeY, 0, yFar);
-        grad.addColorStop(0, lineColor + "00");   // transparent at horizon edge
-        grad.addColorStop(0.35, lineColor);        // fully opaque after ~35% depth
-        grad.addColorStop(1, lineColor);
+        grad.addColorStop(0, color + "00"); // transparent at horizon edge
+        grad.addColorStop(0.35, color); // fully opaque after ~35% depth
+        grad.addColorStop(1, color);
 
-        ctx.lineWidth = lineWidth;
+        ctx.lineWidth = lw;
         ctx.strokeStyle = grad;
-        ctx.globalAlpha = opacity;
+        ctx.globalAlpha = alpha;
         ctx.shadowBlur = 0;
 
         ctx.beginPath();
@@ -120,11 +212,11 @@ export function GridScene({
       // ── Horizontal lines ──────────────────────────────────────────────────
       // Lines close to edgeY (horizon side) fade out; lines near the far edge
       // are fully opaque.
-      const maxDepth = rows * 2;
+      const maxDepth = rowCount * 2;
       const progress = offsetRef.current % 1;
 
       for (let i = 0; i < maxDepth + 1; i++) {
-        const rawT = i / rows + progress / rows;
+        const rawT = i / rowCount + progress / rowCount;
         if (rawT <= 0) continue;
 
         const t = rawT;
@@ -142,12 +234,12 @@ export function GridScene({
         const normalised = Math.min(distFromEdge / planeHeight, 1);
 
         // Fade IN from horizon: transparent near gap edge → opaque further away
-        const fadeIn = Math.min(normalised / 0.35, 1);
-        ctx.globalAlpha = opacity * fadeIn;
-        ctx.shadowColor = glowColor;
-        ctx.shadowBlur = lineWidth * 3;
-        ctx.strokeStyle = lineColor;
-        ctx.lineWidth = lineWidth;
+        const fadeIn = Math.min(normalised / 0.35, 1); // fully opaque after 35% depth
+        ctx.globalAlpha = alpha * fadeIn;
+        ctx.shadowColor = glow;
+        ctx.shadowBlur = lw * 3;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
 
         ctx.beginPath();
         ctx.moveTo(0, y);
@@ -159,55 +251,61 @@ export function GridScene({
       ctx.shadowBlur = 0;
     };
 
-    const draw = () => {
-      const horizonY = height * horizon;
-      const halfGap = (height * gap) / 2;
+    const draw = (p: GridSceneParams) => {
+      const horizonY = height * p.horizon;
+      const halfGap = (height * p.gap) / 2;
 
       // Floor starts below the gap; ceiling starts above the gap
       const floorEdgeY = horizonY + halfGap;
       const ceilEdgeY = horizonY - halfGap;
 
-      ctx.fillStyle = bgColor;
+      ctx.fillStyle = p.bgColor;
       ctx.fillRect(0, 0, width, height);
 
-      if (showFloor) drawPlane(floorEdgeY, horizonY, true);
-      if (showCeiling) drawPlane(ceilEdgeY, horizonY, false);
+      if (p.showFloor) drawPlane(p, floorEdgeY, horizonY, true);
+      if (p.showCeiling) drawPlane(p, ceilEdgeY, horizonY, false);
 
       ctx.globalAlpha = 1;
       ctx.shadowBlur = 0;
     };
 
+    let disposed = false;
     let last = performance.now();
+
     const tick = (now: number) => {
+      // Safety guard: if a frame is queued after teardown for any reason,
+      // never touch the released canvas/context and never reschedule.
+      if (disposed) return;
+
       const dt = (now - last) / 1000;
       last = now;
-      if (speed !== 0) {
-        offsetRef.current += speed * dt * 1.5;
+
+      const p = paramsRef.current;
+      if (p.speed !== 0) {
+        offsetRef.current += p.speed * dt * 1.5;
       }
-      draw();
+
+      draw(p);
+
       rafRef.current = requestAnimationFrame(tick);
     };
 
     rafRef.current = requestAnimationFrame(tick);
 
+    // ── Teardown: release every resource this effect owns, in order ───────
+    // Cancel the pending frame first so no tick can run (and reschedule) after
+    // the observers/listener are gone.
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafRef.current);
-      ro.disconnect();
+      rafRef.current = 0;
+      resizeObserver.disconnect();
+      window.removeEventListener("resize", handleWindowResize);
     };
-  }, [
-    horizon,
-    gap,
-    columns,
-    rows,
-    lineColor,
-    glowColor,
-    bgColor,
-    speed,
-    opacity,
-    lineWidth,
-    showCeiling,
-    showFloor,
-  ]);
+    // Intentionally empty: all tunables are read from paramsRef inside the
+    // loop. Only mount/unmount (and React StrictMode's simulated remount) run
+    // this setup/cleanup pair.
+  }, []);
 
   return (
     <canvas

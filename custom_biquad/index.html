@@ -3,10 +3,50 @@
   <head>
     <meta charset="utf-8">
     <title>wabps</title>
+    <style>
+      html, body { margin: 0; padding: 0; background: #111; }
+      #toolbar {
+        position: fixed; top: 0; left: 0; right: 0; z-index: 20;
+        display: flex; align-items: center; gap: 10px;
+        padding: 8px 12px; box-sizing: border-box;
+        background: rgba(24, 24, 24, 0.95);
+        color: #eee; font-family: monospace; font-size: 14px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+      }
+      #toolbar button {
+        font: inherit; font-size: 15px; padding: 6px 16px;
+        border: 1px solid #8a8a8a; border-radius: 4px;
+        background: #2d6cdf; color: #fff; cursor: pointer;
+      }
+      #toolbar button#cancel-btn { background: #b3261e; }
+      #toolbar button:disabled { opacity: 0.45; cursor: default; }
+      #progress {
+        min-width: 76px; padding: 0 10px; box-sizing: border-box;
+        background: rgba(64, 64, 64, 0.9); color: #fff;
+        height: 28px; line-height: 28px;
+        text-align: center; font-size: 18px; border-radius: 4px;
+        white-space: nowrap;
+      }
+      #progress-track {
+        flex: 1; min-width: 80px; max-width: 420px;
+        height: 10px; background: #333; border-radius: 5px; overflow: hidden;
+      }
+      #progress-fill { display: block; height: 100%; width: 0%; background: #4caf50; }
+      #status-text { color: #cfcfcf; white-space: nowrap; }
+      #band-info { color: #9aa0a6; white-space: nowrap; margin-left: auto; }
+      #output { background: #000; }
+    </style>
   </head>
 
   <body style="margin: 0">
-    <div id="progress" style="position: absolute; left: 0; right: 0; bottom: 0; margin: auto; z-index: 10; background: rgba(64, 64, 64, 0.9); height: 26px; width: 66px; color: white; text-align: center; font-size: 24px; font-family: monospace;"></div>
+    <div id="toolbar">
+      <button id="start-btn" type="button">开始分析</button>
+      <button id="cancel-btn" type="button" disabled>取消</button>
+      <div id="progress" role="status" aria-live="polite">0%</div>
+      <div id="progress-track"><span id="progress-fill"></span></div>
+      <div id="status-text">音频加载中…</div>
+      <div id="band-info"></div>
+    </div>
     <canvas id="output" width="1024" height="600" style="position: absolute; left: 0; right: 0; top: 0; bottom: 0; margin: auto;"></canvas>
 
     <script type="text/javascript">
@@ -894,17 +934,47 @@
 1.00000000000000000,-1.99999227581720085,0.99999999999999956,1.00000000000000000,-1.99994042524660909,0.99994607352698894,1.00000000000000000,-1.99999607504515997,1.00000000000000044,1.00000000000000000,-1.99994206521556839,0.99994743241711515,
 ]
 
+      // ------------------------------------------------------------------
+      // 分段（按频带批次）渲染 + 可取消分析流程
+      //
+      // 生命周期约定：
+      //  * 每次点击“开始分析”开启一个分析会话（session）；一个会话内只创建
+      //    一个 OfflineAudioContext、只 addModule 一次、只创建一个
+      //    AudioWorkletNode，全部 439 个频带在同一次离线渲染中按顺序分段
+      //    处理；切换频带时 worklet 只更换系数并清零滤波器记忆
+      //    （见 biquad-node.js 的 bank 模式），不再每带重建上下文/节点。
+      //  * worklet 每完成一个频带就回传该带的 256 样本窗口平均幅度；
+      //    主线程每凑齐 BATCH_SIZE 个频带就立即把这些行绘制到画布并更新
+      //    进度，因此画布自上而下逐批出现频带行。
+      //  * 取消会置位会话取消标志、唤醒等待循环、清空挂起的 yield 定时器、
+      //    移除 worklet 消息监听、断开节点并关闭离线上下文；画布保留已
+      //    绘制批次，之后任何回调都因会话令牌失效而不再写入。
+      //  * 归一化只在全部频带完成后，基于完整 float_image_data 计算一次；
+      //    分段绘制阶段只写未归一化亮度；取消路径绝不归一化。
+      // 对数频带映射 getFrequency 与系数偏移公式与旧实现逐字一致；
+      // 频带数量（canvas.height = 439）与方向（第 0 行 = 最高频，
+      // 最底行 = 低频）保持不变；旧实现中 y=439 那次绘制落在画布外、
+      // float 下标越界，对最终图像没有贡献，故新流程按可见行 0..438
+      // 自上而下推进，最终像素映射与旧实现完全对应。
+      // ------------------------------------------------------------------
+
       const getFrequency = (n, base_frequency, i, octaves) => {
         return base_frequency * Math.pow(2, i / (n / octaves))
       }
 
       const canvas = document.getElementById("output")
       const canvas_ctx = canvas.getContext('2d')
+      const progressElement = document.getElementById("progress")
+      const progressFill = document.getElementById("progress-fill")
+      const statusText = document.getElementById("status-text")
+      const bandInfo = document.getElementById("band-info")
+      const startButton = document.getElementById("start-btn")
+      const cancelButton = document.getElementById("cancel-btn")
 
       canvas_ctx.fillStyle = "#000000"
       canvas_ctx.fillRect(0, 0, canvas.width, canvas.height)
 
-      // load audio
+      // load audio once; every analysis session reuses the decoded buffer
       const audio_context = new window.AudioContext({
         sampleRate: 44100
       })
@@ -912,7 +982,7 @@
       request.open('GET', 'female_french_numbers_1_10.wav', true)
       request.responseType = 'arraybuffer'
 
-      // analysis parameters
+      // analysis parameters (unchanged)
       const minimum_frequency = 16.34
       const maximum_frequency = audio_context.sampleRate / 2 // linear
       const octaves = 10 // logarithmic
@@ -920,168 +990,495 @@
       const analysis_window_size = 256
       const magnitude_factor = 30
 
-      canvas.height = 439 // linear : Math.round((maximum_frequency - minimum_frequency) / frequency_step)
+      const BAND_COUNT = 439 // canvas.height ; 与旧实现频带数量一致
+      const BATCH_SIZE = 8   // 每批提交绘制的频带数
 
-      const float_image_data = new Float32Array(canvas.width * canvas.height)
+      canvas.height = BAND_COUNT // linear : Math.round((maximum_frequency - minimum_frequency) / frequency_step)
 
-      // load audio sample
-      request.onload = async function () {
-        const audio_data = request.response
+      let audio_buffer = null
+      let audioBufferPromise = null
 
-        audio_context.decodeAudioData(audio_data, async function(audio_buffer) {
-          // setup canvas width from audio length
-          canvas.width = Math.round(audio_buffer.length / analysis_window_size)
+      // 当前分析会话；点击“开始”时新建，完成/取消后释放并置空
+      let activeSession = null
+      let sessionSeq = 0
 
-          const analysis_band = canvas_ctx.createImageData(canvas.width, 1)
-          const analysis_band_data = analysis_band.data
-          const canvas_image_data = canvas_ctx.createImageData(canvas.width, canvas.height)
-          const canvas_data = canvas_image_data.data
+      const setProgressPercent = (percent) => {
+        const p = Math.max(0, Math.min(100, Math.round(percent)))
+        progressElement.textContent = p + '%'
+        progressFill.style.width = p + '%'
+        return p
+      }
 
-          let percent_complete = 0
+      const setButtonsRunning = (running) => {
+        startButton.disabled = running
+        cancelButton.disabled = !running
+      }
 
-          let y = canvas.height
+      // 每次开始都把画布重置为确定的黑色初始状态，避免上一轮（尤其是
+      // 取消轮）的画面残留
+      const resetCanvasForSession = () => {
+        canvas.width = Math.round(audio_buffer.length / analysis_window_size)
+        canvas.height = BAND_COUNT
+        canvas_ctx.fillStyle = "#000000"
+        canvas_ctx.fillRect(0, 0, canvas.width, canvas.height)
+      }
 
-          // now is where the analysis fun begin
-          // this run the filter on an audio source multiple time, each time with different Q frequency
-          // the result of each frequency band is drawn onto the canvas
-          const analyze_frequency_band = async (current_frequency) => {
-            let x = 0
-
-            // create offline audio context & connect graph
-            const offline_audio_ctx = new OfflineAudioContext(1, audio_buffer.length, audio_context.sampleRate)
-
-            // create a custom biquad node
-            await offline_audio_ctx.audioWorklet.addModule('biquad-node.js').then(() => {
-
-            });
-
-
-            const biquad_worklet_node = new AudioWorkletNode(offline_audio_ctx, 'biquad-node')
-            biquad_worklet_node.connect(offline_audio_ctx.destination)
-            //
-
-            const source_node = offline_audio_ctx.createBufferSource()
-            source_node.buffer = audio_buffer
-
-            // receiving data form the worklet signal that it is ready to process
-            biquad_worklet_node.port.onmessage = () => {
-              source_node.connect(biquad_worklet_node)
-              source_node.start(0)
-
-              // start frequency band analysis & rendering
-              offline_audio_ctx.startRendering().then((rendered_buffer) => {
-                const pcmf32_buffer = rendered_buffer.getChannelData(0)
-
-                // draw frequency band
-                let analysis_data = []
-                for (let i = 0; i < pcmf32_buffer.length; i += 1) {
-                  analysis_data.push(pcmf32_buffer[i])
-
-                  if (analysis_data.length >= analysis_window_size) {
-                    let mean_amplitude = 0
-                    for (let j = 0; j < analysis_data.length; j += 1) {
-                      mean_amplitude += Math.abs(analysis_data[j])
-                    }
-                    mean_amplitude /= analysis_data.length
-
-                    const color = Math.round(mean_amplitude * 255 * magnitude_factor)
-
-                    float_image_data[x + y * canvas.width] = mean_amplitude
-
-                    const index = x * 4
-                    analysis_band_data[index + 0] = color
-                    analysis_band_data[index + 1] = color
-                    analysis_band_data[index + 2] = color
-                    analysis_band_data[index + 3] = 255
-
-                    analysis_data = []
-
-                    x += 1
-                  }
-                }
-
-                canvas_ctx.putImageData(analysis_band, 0, y)
-
-                // once done instruct to run it again for the next frequency band unless it reach the maximum frequency
-                if (y > 0) {
-                  // initialize new frequency band position
-                  x = 0
-                  y -= 1
-
-                  // compute progress %
-                  const percent_complete_new = Math.round((1 - y / canvas.height) * 100)
-                  if (percent_complete_new != percent_complete) {
-                    const progressElement = document.getElementById("progress")
-                    progressElement.innerText = percent_complete_new + '%'
-
-                    percent_complete = percent_complete_new                  
-                  }
-
-                  // linear : current_frequency + frequency_step
-                  setTimeout(analyze_frequency_band, 0, getFrequency(canvas.height, minimum_frequency, canvas.height - y, octaves))
-                } else { // it ended
-                  // find maximum value so that we can normalize
-                  let max_value = 0
-                  for (let i = 0; i < canvas.width; i += 1) {
-                    for (let j = 0; j < canvas.height; j += 1) {
-                      const index = i + j * canvas.width
-
-                      const value = float_image_data[index]
-
-                      if (max_value < value) {
-                        max_value = value
-                      }
-                    }
-                  }
-
-                  // normalize & draw it
-                  for (let i = 0; i < canvas.width; i += 1) {
-                    for (let j = 0; j < canvas.height; j += 1) {
-                      const index = i + j * canvas.width
-                      const canvas_index = (i + j * canvas.width) * 4
-
-                      const norm_value = float_image_data[index] / max_value
-                      const value = Math.round(norm_value * 255)
-
-                      canvas_data[canvas_index + 0] = value
-                      canvas_data[canvas_index + 1] = value
-                      canvas_data[canvas_index + 2] = value
-                      canvas_data[canvas_index + 3] = 255
-                    }
-                  }
-
-                  canvas_ctx.putImageData(canvas_image_data, 0, 0)
-                }
-              })
-            }
-
-            // feed the biquad worklet from the stored coefficients for the current frequency band
-            // note : one could apply several filters based on different height for some sort of multiresolution analysis
-            let biquad_coeffs_source = second_order_coeff
-
-            const cascades = biquad_coeffs_source[0]
-
-            const coeffs_offset = 1 + y * (1 + (6 * cascades)) + 1
-
-            let coeffs = biquad_coeffs_source.slice(coeffs_offset, coeffs_offset + 6 * cascades)
-            const coeffs_data = [biquad_coeffs_source[coeffs_offset - 1]] // initialize with gain value
-            // push coefficients
-            for (let i = 0; i < cascades * 6; i += 6) {
-              coeffs_data.push(coeffs[i + 1])
-              coeffs_data.push(coeffs[i + 2])
-              coeffs_data.push(coeffs[i + 4])
-              coeffs_data.push(coeffs[i + 5])
-            }
-
-            biquad_worklet_node.port.postMessage({ coeffs: coeffs_data, cascades: cascades })
-            //
+      // 与旧实现完全相同的系数偏移/抽取逻辑：
+      //   cascades = second_order_coeff[0]
+      //   coeffs_offset = 1 + row * (1 + (6 * cascades)) + 1
+      // 返回的 coeffs_data 即旧代码发给 worklet 的 [gain, b1,b2,a1,a2, ...]
+      const buildBandCoeffs = (row) => {
+        const cascades = second_order_coeff[0]
+        const coeffs_offset = 1 + row * (1 + (6 * cascades)) + 1
+        const coeffs = second_order_coeff.slice(coeffs_offset, coeffs_offset + 6 * cascades)
+        const coeffs_data = [second_order_coeff[coeffs_offset - 1]] // initialize with gain value
+        for (let i = 0; i < cascades * 6; i += 6) {
+          coeffs_data.push(coeffs[i + 1])
+          coeffs_data.push(coeffs[i + 2])
+          coeffs_data.push(coeffs[i + 4])
+          coeffs_data.push(coeffs[i + 5])
         }
-          await analyze_frequency_band(minimum_frequency)
-        }, function () {
-          window.alert('Could not load audio file.')
+        // 保留原有对数频带映射表达式（与旧链路上传递的 current_frequency
+        // 同值；系数选择仍由 row 的偏移决定）
+        const frequency = getFrequency(canvas.height, minimum_frequency, canvas.height - row, octaves)
+        return { coeffs_data, frequency, cascades }
+      }
+
+      // 释放会话持有的全部音频资源与消息监听；可被取消路径与收尾路径共用
+      const releaseSession = (session) => {
+        if (!session) return
+        session.released = true
+
+        if (session.yieldTimer !== null && session.yieldTimer !== undefined) {
+          clearTimeout(session.yieldTimer)
+          session.yieldTimer = null
+        }
+
+        try {
+          if (session.node) {
+            // 先摘掉消息监听，保证关闭/断开过程中或之后的 worklet 回调
+            // 不可能再触达画布逻辑
+            session.node.port.onmessage = null
+            session.node.disconnect()
+          }
+        } catch (err) { /* node already gone */ }
+
+        try {
+          if (session.source) {
+            session.source.disconnect()
+          }
+        } catch (err) { /* source already gone */ }
+
+        try {
+          if (session.ctx) {
+            const closePromise = session.ctx.close()
+            if (closePromise && typeof closePromise.catch === 'function') {
+              closePromise.catch(() => {})
+            }
+          }
+        } catch (err) { /* context already closed */ }
+
+        if (activeSession === session) {
+          activeSession = null
+        }
+      }
+
+      // worklet -> 主线程消息：只做入队/唤醒，绘制在批处理循环中完成，
+      // 所有写入都带会话身份与取消标志校验
+      const handleWorkletMessage = (session, data) => {
+        if (!session || session.released || session.cancelled || activeSession !== session) {
+          return
+        }
+        if (!data) return
+
+        if (data.type === 'ready') {
+          if (session.readyResolve) {
+            const resolve = session.readyResolve
+            session.readyResolve = null
+            resolve()
+          }
+          return
+        }
+
+        if (data.type === 'band-result') {
+          session.queue.push({ row: data.band, means: data.means })
+          session.received += 1
+          bandInfo.textContent = `${Math.min(session.received, BAND_COUNT)} / ${BAND_COUNT} 频带`
+          // 只有凑齐一个批次（或全部频带已到齐）才唤醒批处理循环，
+          // 保证一次 commit 对应 BATCH_SIZE 个频带行
+          if (session.waiter && (session.queue.length >= BATCH_SIZE || session.bankDone)) {
+            const wake = session.waiter
+            session.waiter = null
+            wake()
+          }
+          return
+        }
+
+        if (data.type === 'bank-done') {
+          session.bankDone = true
+          if (session.waiter) {
+            const wake = session.waiter
+            session.waiter = null
+            wake()
+          }
+          return
+        }
+
+        // 兼容旧 worklet 协议的就绪回执 true
+        if (data === true && session.readyResolve) {
+          const resolve = session.readyResolve
+          session.readyResolve = null
+          resolve()
+        }
+      }
+
+      // 把一批频带结果写入 float 数据并以“未归一化亮度”绘制对应行
+      const commitBatch = (session, batch) => {
+        if (!batch || batch.length === 0) return
+
+        const width = canvas.width
+        const firstRow = batch[0].row
+        const batchImage = canvas_ctx.createImageData(width, batch.length)
+        const imageData = batchImage.data
+
+        for (let b = 0; b < batch.length; b += 1) {
+          const row = batch[b].row
+          const means = batch[b].means
+          const localRow = row - firstRow
+          const floatRowOffset = row * width
+
+          for (let x = 0; x < width; x += 1) {
+            // 与旧实现一致：仅完整 analysis_window_size 窗口产生幅度值；
+            // 不足一个窗口的尾部样本与多出的末列按 0 处理
+            const meanAmplitude = (means && x < means.length) ? means[x] : 0
+
+            session.floatImageData[x + floatRowOffset] = meanAmplitude
+
+            // 分段阶段只显示未归一化亮度（保留 magnitude_factor 增益，
+            // Uint8ClampedArray 会把 >255 的值钳制到 255）
+            const color = Math.round(meanAmplitude * 255 * magnitude_factor)
+            const pixelIndex = (x + localRow * width) * 4
+            imageData[pixelIndex + 0] = color
+            imageData[pixelIndex + 1] = color
+            imageData[pixelIndex + 2] = color
+            imageData[pixelIndex + 3] = 255
+          }
+        }
+
+        canvas_ctx.putImageData(batchImage, 0, firstRow)
+        session.committedRows += batch.length
+        setProgressPercent((session.committedRows / BAND_COUNT) * 100)
+      }
+
+      // 全部频带完成后：基于整幅 float 数据求一次全局最大值并归一化整图
+      const finalizeNormalization = (session) => {
+        if (session.cancelled || session.released || activeSession !== session) {
+          return
+        }
+
+        const floatData = session.floatImageData
+        let maxValue = 0
+        for (let i = 0; i < floatData.length; i += 1) {
+          const value = floatData[i]
+          if (Number.isFinite(value) && value > maxValue) {
+            maxValue = value
+          }
+        }
+        session.normalizationMax = maxValue
+
+        const width = canvas.width
+        const height = canvas.height
+        const normalizedImage = canvas_ctx.createImageData(width, height)
+        const canvasData = normalizedImage.data
+
+        if (maxValue > 0) {
+          for (let j = 0; j < height; j += 1) {
+            for (let i = 0; i < width; i += 1) {
+              const index = i + j * width
+              const normalizedValue = floatData[index] / maxValue
+              const value = Math.round(normalizedValue * 255)
+              const canvasIndex = index * 4
+              canvasData[canvasIndex + 0] = value
+              canvasData[canvasIndex + 1] = value
+              canvasData[canvasIndex + 2] = value
+              canvasData[canvasIndex + 3] = 255
+            }
+          }
+        } else {
+          // 全静音音频：输出纯黑不透明图
+          for (let p = 3; p < canvasData.length; p += 4) {
+            canvasData[p] = 255
+          }
+        }
+
+        canvas_ctx.putImageData(normalizedImage, 0, 0)
+
+        setProgressPercent(100)
+        progressElement.textContent = '100%'
+        statusText.textContent = '分析完成 · 已基于整幅数据归一化'
+        bandInfo.textContent = `${BAND_COUNT} / ${BAND_COUNT} 频带`
+        session.state = 'completed'
+      }
+
+      const waitForBatchReady = (session) => new Promise((resolve) => {
+        if (session.queue.length >= BATCH_SIZE || session.bankDone) {
+          resolve()
+          return
+        }
+        session.waiter = resolve
+      })
+
+      // 批次之间让出主线程一个事件循环，使浏览器有机会绘制已提交批次、
+      // 也让取消点击能及时被处理；定时器 id 登记在会话上，取消时清除
+      const yieldToPaint = (session) => new Promise((resolve) => {
+        session.yieldTimer = setTimeout(() => {
+          session.yieldTimer = null
+          resolve()
+        }, 0)
+      })
+
+      const raceCancel = (session, promise) => Promise.race([promise, session.cancelPromise])
+
+      const runSession = async () => {
+        // 若用户在音频解码完成前就点击开始，先等待同一个加载 Promise
+        if (!audio_buffer) {
+          statusText.textContent = '音频加载中…'
+          await audioBufferPromise
+        }
+        if (!audio_buffer) {
+          throw new Error('audio buffer is not ready')
+        }
+
+        const sessionId = ++sessionSeq
+        const session = {
+          id: sessionId,
+          cancelled: false,
+          released: false,
+          state: 'starting',
+          ctx: null,
+          node: null,
+          source: null,
+          renderPromise: null,
+          floatImageData: new Float32Array(canvas.width * canvas.height),
+          queue: [],
+          received: 0,
+          committedRows: 0,
+          bankDone: false,
+          waiter: null,
+          yieldTimer: null,
+          readyResolve: null,
+          normalizationMax: 0,
+          cancelPromise: null,
+          cancelResolve: null
+        }
+        session.cancelPromise = new Promise((resolve) => {
+          session.cancelResolve = resolve
         })
 
+        activeSession = session
+        setButtonsRunning(true)
+
+        // 干净状态：黑底画布 + 0% + 全新 float 数组（无旧轮次位置/最大值）
+        resetCanvasForSession()
+        session.floatImageData = new Float32Array(canvas.width * canvas.height)
+        progressElement.textContent = '0%'
+        progressFill.style.width = '0%'
+        statusText.textContent = '分析中…'
+        bandInfo.textContent = '0 / ' + BAND_COUNT + ' 频带'
+
+        try {
+          const renderSampleRate = audio_buffer.sampleRate || audio_context.sampleRate
+          const bandLength = audio_buffer.length
+
+          // —— 整个分析会话唯一的离线上下文 ——
+          const offlineAudioCtx = new OfflineAudioContext(
+            1,
+            BAND_COUNT * bandLength,
+            renderSampleRate
+          )
+          session.ctx = offlineAudioCtx
+
+          // —— worklet 模块只加载一次 ——
+          await offlineAudioCtx.audioWorklet.addModule('biquad-node.js')
+          if (session.cancelled || session.released) return
+
+          // —— 整个分析会话唯一的 worklet 节点 ——
+          const biquadWorkletNode = new AudioWorkletNode(offlineAudioCtx, 'biquad-node')
+          session.node = biquadWorkletNode
+          biquadWorkletNode.connect(offlineAudioCtx.destination)
+
+          const readyPromise = new Promise((resolve) => {
+            session.readyResolve = resolve
+          })
+          biquadWorkletNode.port.onmessage = (event) => {
+            handleWorkletMessage(session, event.data)
+          }
+
+          // 用保留的偏移/映射逻辑构造全部频带系数（顺序与画布行 0..438
+          // 一一对应：row 0 为最高频系数块，row 438 为低频系数块）
+          const bands = []
+          let cascades = second_order_coeff[0]
+          for (let row = 0; row < BAND_COUNT; row += 1) {
+            const built = buildBandCoeffs(row)
+            cascades = built.cascades
+            bands.push(built.coeffs_data)
+          }
+
+          // 一次性把频带组交给复用节点；worklet 在每段边界自行换系数、
+          // 清记忆并回传每带结果
+          biquadWorkletNode.port.postMessage({
+            type: 'bank',
+            cascades: cascades,
+            windowSize: analysis_window_size,
+            segmentLength: bandLength,
+            bands: bands
+          })
+
+          await raceCancel(session, readyPromise)
+          if (session.cancelled || session.released) return
+
+          // 单个循环源循环播放同一音频 BAND_COUNT 次，与 439 个等长分段对齐
+          const sourceNode = offlineAudioCtx.createBufferSource()
+          sourceNode.buffer = audio_buffer
+          sourceNode.loop = true
+          sourceNode.connect(biquadWorkletNode)
+          session.source = sourceNode
+          sourceNode.start(0)
+
+          const renderingPromise = offlineAudioCtx.startRendering()
+          session.renderPromise = renderingPromise
+          renderingPromise.catch(() => {
+            // 取消时 close() 可能使渲染 Promise reject；由会话标志统一处理
+          })
+
+          // —— 批处理推进：每凑齐一批立即绘制 + 更新进度 ——
+          while (!session.cancelled) {
+            await raceCancel(session, waitForBatchReady(session))
+            if (session.cancelled || session.released) return
+
+            const batch = session.queue.splice(0, BATCH_SIZE)
+            if (batch.length > 0) {
+              commitBatch(session, batch)
+              await raceCancel(session, yieldToPaint(session))
+              if (session.cancelled || session.released) return
+            }
+
+            if (session.committedRows >= BAND_COUNT) break
+            if (session.bankDone && session.queue.length === 0) break
+          }
+
+          if (session.cancelled || session.released) return
+
+          // 等离线渲染本身收尾（结果消息已全部入队，这里仅确保图渲染结束）
+          await raceCancel(session, renderingPromise.catch(() => {}))
+          if (session.cancelled || session.released) return
+
+          // 兜底提交最后一个不足 BATCH_SIZE 的尾批
+          if (session.queue.length > 0) {
+            commitBatch(session, session.queue.splice(0, session.queue.length))
+          }
+
+          if (session.committedRows < BAND_COUNT) {
+            throw new Error('频带结果不完整：' + session.committedRows + ' / ' + BAND_COUNT)
+          }
+
+          // —— 全部频带完成后，归一化只执行这一次 ——
+          finalizeNormalization(session)
+          session.state = 'completed'
+        } catch (err) {
+          // 取消会关闭离线上下文，可能使在途的 addModule / startRendering
+          // Promise reject；这类由取消引发的中断静默退出即可
+          if (session.cancelled || session.released) {
+            return
+          }
+          throw err
+        } finally {
+          if (activeSession === session) {
+            releaseSession(session)
+          }
+        }
       }
+
+      const cancelAnalysis = () => {
+        const session = activeSession
+        if (!session || session.cancelled) return
+
+        session.cancelled = true
+        session.state = 'cancelled'
+
+        // 进度区明确显示“已取消”；画布保持已绘制批次，不做清空或覆盖
+        const donePercent = Math.round((session.committedRows / BAND_COUNT) * 100)
+        progressElement.textContent = '已取消'
+        progressFill.style.width = donePercent + '%'
+        statusText.textContent = '已取消 · 画布保留取消前已绘制的频带'
+        bandInfo.textContent = `已绘制 ${session.committedRows} / ${BAND_COUNT} 频带`
+
+        startButton.disabled = false
+        cancelButton.disabled = true
+
+        // 唤醒可能正等待批次/让步的异步循环，使其沿取消标志退出
+        if (session.cancelResolve) {
+          try { session.cancelResolve() } catch (err) { /* noop */ }
+        }
+
+        // 停止后续调度并释放音频节点与消息监听、关闭离线上下文
+        releaseSession(session)
+      }
+
+      startButton.addEventListener('click', () => {
+        startButton.disabled = true
+        runSession().catch((err) => {
+          if (activeSession && !activeSession.cancelled) {
+            statusText.textContent = '分析出错：' + (err && err.message ? err.message : String(err))
+          }
+          // eslint-disable-next-line no-console
+          console.error('[wabps] analysis session failed:', err)
+        }).finally(() => {
+          setButtonsRunning(false)
+        })
+      })
+
+      cancelButton.addEventListener('click', cancelAnalysis)
+
+      // load audio sample（只加载/解码一次，开始与取消后重开都复用）
+      audioBufferPromise = new Promise((resolve, reject) => {
+        request.onload = function () {
+          if (request.status !== 0 && request.status !== 200) {
+            reject(new Error('audio HTTP status ' + request.status))
+            return
+          }
+          const audio_data = request.response
+          audio_context.decodeAudioData(
+            audio_data,
+            function (audio_buffer) {
+              resolve(audio_buffer)
+            },
+            function (decodeError) {
+              reject(decodeError || new Error('decodeAudioData failed'))
+            }
+          )
+        }
+        request.onerror = function () {
+          reject(new Error('audio request failed'))
+        }
+      })
+
+      audioBufferPromise.then((audioBuffer) => {
+        audio_buffer = audioBuffer
+
+        // setup canvas width from audio length（与旧实现一致）
+        canvas.width = Math.round(audio_buffer.length / analysis_window_size)
+        canvas.height = BAND_COUNT
+        canvas_ctx.fillStyle = "#000000"
+        canvas_ctx.fillRect(0, 0, canvas.width, canvas.height)
+
+        statusText.textContent = `音频已加载（${audioBuffer.length} 采样 / ${audioBuffer.duration.toFixed(2)}s），点击“开始分析”`
+        bandInfo.textContent = `${BAND_COUNT} 频带 · 每批 ${BATCH_SIZE} 带`
+        startButton.disabled = false
+      }).catch(() => {
+        statusText.textContent = '音频加载失败'
+        window.alert('Could not load audio file.')
+      })
 
       request.send()
     }

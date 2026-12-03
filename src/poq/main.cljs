@@ -27,6 +27,12 @@
 (def bpm-range [60 240])
 (def swing-range [0 75])
 
+;; Coalescing window for high-frequency slider updates. While a slider is
+;; dragged the atom value (and persisted setting) updates on every event, but
+;; the expensive "rebuild buffer + swap source" chain only runs once after the
+;; stream goes quiet or immediately on release.
+(def slider-coalesce-ms 80)
+
 (def local-storage-keys [:bpm :swing])
 
 (def buttons {:play (rc/inline "sprites/button-play.svg")
@@ -40,6 +46,33 @@
                                 (select-keys *state local-storage-keys))
                               (fn [*state]
                                 (merge initial-state *state))))
+
+;; Live audio handles live outside the Reagent atom so that swapping a source
+;; (which happens on every parameter commit) does not trigger a component
+;; re-render by itself. This session is owned by the play/stop state machine
+;; and is fully reset on every stop.
+(defonce audio-session
+  (atom {:context nil          ; the single AudioContext for the current play session
+         :source nil           ; the currently sounding BufferSourceNode
+         :buffer nil           ; the buffer the current source plays
+         :built-key nil        ; [bpm swing] the current buffer was built from
+         :rebuild-timer nil    ; pending coalesced rebuild timeout id
+         :generation 0}))
+
+;; Cumulative counters for console/automated verification. They survive
+;; play/stop cycles so a test can assert context/source lifecycle.
+(defonce audio-stats
+  (atom {:contexts-created 0
+         :contexts-closed 0
+         :buffers-built 0
+         :sources-swapped 0
+         :sources-stopped 0
+         :rebuilds-coalesced 0}))
+
+(defn reset-audio-session! []
+  (reset! audio-session
+          {:context nil :source nil :buffer nil
+           :built-key nil :rebuild-timer nil :generation 0}))
 
 ; *** non-mutating functions *** ;
 
@@ -75,9 +108,52 @@
 (defn get-swing [*state]
   (-> *state :swing int (min (last swing-range)) (max (first swing-range))))
 
-; *** mutations *** ;
+(defn current-param-key [*state]
+  [(get-bpm *state) (get-swing *state)])
 
-(defn make-click-track-audio-buffer! [{:keys [context bpm swing] :as *state}]
+; *** audio primitives (all defensive: rapid toggles must never throw) *** ;
+
+(defn create-context! []
+  (try
+    (let [context (audio-context.)]
+      (swap! audio-stats update :contexts-created inc)
+      context)
+    (catch :default e
+      (js/console.error "PocketSync: could not create AudioContext" e)
+      nil)))
+
+(defn stop-source-safe! [source]
+  (when source
+    (try
+      (stop-source! source)
+      (swap! audio-stats update :sources-stopped inc)
+      nil
+      (catch :default e
+        ;; A source whose context was already closed/stopped can reject here;
+        ;; teardown must still complete and never leak into a click handler.
+        (js/console.warn "PocketSync: stop source failed" e)
+        nil))))
+
+(defn close-context-safe! [context]
+  (when context
+    (try
+      (if (= (aget context "state") "closed")
+        nil
+        (do
+          (swap! audio-stats update :contexts-closed inc)
+          (let [result (.close context)]
+            ;; close() returns a Promise in modern browsers; swallow rejections.
+            (when (and result (aget result "catch"))
+              (.catch result (fn [_] nil))))))
+      (catch :default e
+        (js/console.warn "PocketSync: close AudioContext failed" e)
+        nil))))
+
+; *** buffer construction / source swapping *** ;
+
+(defn build-click-buffer! [context bpm swing]
+  ;; Same sync-pattern math as the original implementation; bpm/swing are
+  ;; already clamped to the supported ranges by the callers.
   (let [beat-seconds (/ (/ 60 bpm) 2)
         beats 2
         sample-rate (aget context "sampleRate")
@@ -85,64 +161,175 @@
         frame-count (* beats frames-per-beat)
         swing-frames (-> swing (/ 100) (* frames-per-beat))
         buffer (.createBuffer context 2 frame-count sample-rate)]
-    (doseq [b [0]]
-      (let [array-buffer (.getChannelData buffer b)]
-        (doseq [beat (range beats) i (range frames-per-beat)]
-          (aset array-buffer
-                (+ i (* beat frames-per-beat))
-                (if
-                  (if (= (mod beat 2) 0)
-                    (< i 882)
-                    (and (< (- i swing-frames) 882)
-                         (> i swing-frames)))
-                  1.0
-                  -0.01)))))
-    (assoc *state :audio-buffer buffer)))
+    (let [array-buffer (.getChannelData buffer 0)]
+      (doseq [beat (range beats) i (range frames-per-beat)]
+        (aset array-buffer
+              (+ i (* beat frames-per-beat))
+              (if
+                (if (= (mod beat 2) 0)
+                  (< i 882)
+                  (and (< (- i swing-frames) 882)
+                       (> i swing-frames)))
+                1.0
+                -0.01)))
+      (swap! audio-stats update :buffers-built inc)
+      buffer)))
 
-(defn play-click-track! [{:keys [context audio-buffer audio-source] :as *state}]
-  (assoc *state :audio-source
-         (seamless-loop-audio-buffer! context audio-buffer audio-source)))
+(defn rebuild-click-track! [state]
+  "Rebuild the click buffer from the latest clamped params and atomically
+  swap the playing source. The dopeloop seamless swap starts the new source
+  and then stops/disconnects the old one, so at most one source is audible.
+  Rebuilds for an already-built parameter key are skipped (coalesces the
+  duplicate release events that touch devices can emit)."
+  (let [{:keys [context source built-key]} @audio-session
+        param-key (current-param-key @state)]
+    (when (and context
+               (not= (aget context "state") "closed")
+               (not= param-key built-key))
+      (let [buffer (build-click-buffer! context (first param-key) (second param-key))
+            new-source (seamless-loop-audio-buffer! context buffer source)]
+        (swap! audio-stats update :sources-swapped inc)
+        (swap! audio-session
+               #(-> %
+                    (assoc :buffer buffer
+                           :source new-source
+                           :built-key param-key)
+                    (update :generation inc)))
+        new-source))))
 
-(defn update-loop! [state]
-  (let [{:keys [playing]} @state]
-    (when playing
-      (swap! state
-             #(-> % make-click-track-audio-buffer! play-click-track!)))))
+; *** high-frequency update coalescing *** ;
+
+(defn cancel-scheduled-rebuild! []
+  (when-let [timer (:rebuild-timer @audio-session)]
+    (js/clearTimeout timer)
+    (swap! audio-session assoc :rebuild-timer nil)))
+
+(defn schedule-rebuild! [state]
+  "Coalesce a burst of slider events into a single trailing rebuild."
+  (cancel-scheduled-rebuild!)
+  (swap! audio-stats update :rebuilds-coalesced inc)
+  (let [timer (js/setTimeout
+                (fn []
+                  (swap! audio-session assoc :rebuild-timer nil)
+                  (when (:playing @state)
+                    (rebuild-click-track! state)))
+                slider-coalesce-ms)]
+    (swap! audio-session assoc :rebuild-timer timer)))
+
+(defn commit-param-change! [state]
+  "Flush a pending coalesced rebuild immediately (slider release / blur /
+  discrete +/- and tap changes)."
+  (cancel-scheduled-rebuild!)
+  (when (:playing @state)
+    (rebuild-click-track! state)))
+
+; *** playback state machine (guarded against stale/rapid clicks) *** ;
 
 (defn play! [state]
-  (wake-screen-lock true)
-  (swap! state assoc :playing true :context (audio-context.))
-  (update-loop! state))
+  ;; The button handler reads the authoritative atom, and play! itself is
+  ;; idempotent: a stale React closure or a double click while already playing
+  ;; must never create a second context/source.
+  (when-not (:playing @state)
+    (wake-screen-lock true)
+    (cancel-scheduled-rebuild!)
+    (reset-audio-session!)
+    (let [context (create-context!)]
+      (if-not context
+        (do (wake-screen-lock false) nil)
+        (do
+          (swap! audio-session assoc :context context)
+          (swap! state assoc :playing true :playback-position nil)
+          ;; A context created outside a running gesture may start suspended.
+          (when (= (aget context "state") "suspended")
+            (try (.resume context) (catch :default _e nil)))
+          (rebuild-click-track! state))))))
 
 (defn stop! [state]
-  (wake-screen-lock false)
-  (let [click-track-audio-source (@state :audio-source)]
-    (.close (:context @state))
-    (swap! state dissoc :playing :audio-source :audio-buffer :context :playback-position)
-    (stop-source! click-track-audio-source)))
+  ;; Idempotent: repeated/stale stop clicks with nothing playing are no-ops,
+  ;; so we never dereference a null context and never throw from the handler.
+  (when (:playing @state)
+    (wake-screen-lock false)
+    (cancel-scheduled-rebuild!)
+    (let [{:keys [context source]} @audio-session]
+      ;; Stop and release every source FIRST, then close the context. Closing
+      ;; first (the old order) could make source.stop() throw and left the
+      ;; state atom untouched on error.
+      (stop-source-safe! source)
+      (close-context-safe! context)
+      (reset-audio-session!))
+    ;; Clearing playback-position stops the pinger indicator immediately;
+    ;; the poll tick below is gated on :playing and the live session.
+    (swap! state dissoc :playing :playback-position)))
 
-(defn poll-playback-position! [state ms callback]
+(defn toggle-playback! [state]
+  (if (:playing @state) (stop! state) (play! state)))
+
+(defn poll-playback-position! [state ms]
+  ;; A single interval for the lifetime of the page. It only publishes
+  ;; positions while playback is active and a live source exists; after stop
+  ;; every tick is a no-op (so the indicator cannot flicker), and play!
+  ;; repopulates the session so polling resumes automatically.
   (js/setInterval
     (fn []
-      (let [audio-context (:context @state)
-            audio-source (:audio-source @state)]
-        (when (and audio-context audio-source)
-          (callback (get-loop-position audio-context audio-source)))))
+      (try
+        (let [playing (:playing @state)
+              context (:context @audio-session)
+              source (:source @audio-session)]
+          (when (and playing context source
+                     (not= (aget context "state") "closed"))
+            (swap! state assoc :playback-position
+                   (get-loop-position context source))))
+        (catch :default _e nil)))
     ms))
 
 (defn tap! [state]
   (let [previous-state @state
         updated-state (swap! state new-tap)]
     (when (not= updated-state previous-state)
-      (update-loop! state))))
+      (commit-param-change! state))))
 
 (defn update-val! [state k ev]
-  (swap! state
-         assoc-in k (if (number? ev) ev (int (-> ev .-target .-value)))))
+  (let [value (if (number? ev) ev (int (-> ev .-target .-value)))]
+    (swap! state assoc k value)
+    ;; While playing, coalesce the slider stream; while stopped the value is
+    ;; still persisted by storage-atom and picked up by the next play!.
+    (when (:playing @state)
+      (schedule-rebuild! state))))
 
 (defn update-loop-val! [state k update-fn]
-  (swap! state update-in [k] update-fn)
-  (update-loop! state))
+  (swap! state update k update-fn)
+  (commit-param-change! state))
+
+; *** console / automated verification handle *** ;
+
+(defn debug-snapshot []
+  (let [session @audio-session
+        stats @audio-stats]
+    {:playing (:playing @state)
+     :bpm (get-bpm @state)
+     :swing (get-swing @state)
+     :raw-bpm (:bpm @state)
+     :raw-swing (:swing @state)
+     :playback-position (:playback-position @state)
+     :context-alive (boolean (:context session))
+     :source-alive (boolean (:source session))
+     :rebuild-pending (boolean (:rebuild-timer session))
+     :built-key (:built-key session)
+     :stats stats}))
+
+(defn debug-snapshot-js []
+  (clj->js (debug-snapshot)))
+
+(defn expose-debug-api! []
+  (aset js/window "PocketSyncDebug"
+        (clj->js {:snapshot debug-snapshot-js
+                  :play #(play! state)
+                  :stop #(stop! state)
+                  :toggle #(toggle-playback! state)
+                  :set-bpm #(update-val! state :bpm (int %))
+                  :set-swing #(update-val! state :swing (int %))
+                  :commit #(commit-param-change! state)
+                  :schedule #(schedule-rebuild! state)})))
 
 ; *** components *** ;
 
@@ -157,9 +344,11 @@
       {:type "range"
        :min min-val
        :max max-val
-       :on-change #(update-val! state [k] %)
-       :on-mouse-up #(update-loop! state)
-       :on-touch-end #(update-loop! state)
+       :on-change #(update-val! state k %)
+       :on-mouse-up #(commit-param-change! state)
+       :on-touch-end #(commit-param-change! state)
+       :on-key-up #(commit-param-change! state)
+       :on-blur #(commit-param-change! state)
        :value value}]]))
 
 (defn component-tick-tock [playback-position]
@@ -226,7 +415,7 @@
       [:div.highlight.device-warning
        (when (< device-volume 0.9)
          "Set device volume to max for sync.")]
-      [:button#play {:on-click #(if playing (stop! state) (play! state))
+      [:button#play {:on-click #(toggle-playback! state)
                      :ref (fn [el]
                             (when el
                               (aset el "innerHTML" (if playing (:stop buttons) (:play buttons)))))}]]])
@@ -251,8 +440,9 @@
                (-> js/document (.querySelector "main"))))
 
 (defn main! []
-  (manage-audio-context-ios #(:context @state))
+  (manage-audio-context-ios #(:context @audio-session))
   (poll-device-volume 250 #(swap! state assoc :device-volume %))
-  (poll-playback-position! state 16 #(swap! state assoc :playback-position %))
+  (poll-playback-position! state 16)
   (on-device-ready #(lock-screen-orientation "portrait-primary"))
+  (expose-debug-api!)
   (reload!))

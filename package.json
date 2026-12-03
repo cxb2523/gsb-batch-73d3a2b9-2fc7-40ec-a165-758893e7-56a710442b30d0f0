@@ -13,6 +13,8 @@
     "storage-atom": "github:chr15m/storage-atom#ea2ba37"
   },
   "scripts": {
-    "watch": "shadow-cljs watch app"
+    "watch": "shadow-cljs watch app",
+    "build": "shadow-cljs compile app",
+    "test:audio-chain": "node test/verify-audio-chain.mjs"
   }
 }

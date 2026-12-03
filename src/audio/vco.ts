@@ -52,6 +52,11 @@ export class Vco {
     return this.amp;
   }
 
+  /** Stops the underlying oscillator. Used when a voice unit is disposed. */
+  stop() {
+    this.oscillator.stop();
+  }
+
   constructor(private context: AudioContext) {
     this.oscillator = this.context.createOscillator();
     this.oscillator.type = 'sawtooth';

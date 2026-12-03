@@ -1,21 +1,19 @@
 import React, { Component } from 'react';
 import {
   Card,
-  ButtonGroup,
-  Button,
   Row,
   Col,
   ToggleButtonGroup,
   ToggleButton
 } from 'react-bootstrap';
 import Knob from 'react-canvas-knob';
-import { Lfo } from '../audio/lfo';
-import { Lpf } from '../audio/lpf';
-import { ModType } from '../audio/engine';
+import { ModType } from '../audio/mod-type';
+import { FilterConfig } from '../audio/synth-config';
 
 export interface FilterComponentProps {
-  filter: Lpf;
-  patchFilter: Function;
+  config: FilterConfig;
+  onPatch: (mode: ModType) => void;
+  onChange: (patch: Partial<FilterConfig>) => void;
 }
 
 export class FilterComponent extends Component<FilterComponentProps, any> {
@@ -24,6 +22,7 @@ export class FilterComponent extends Component<FilterComponentProps, any> {
   }
 
   render() {
+    const { config, onPatch, onChange } = this.props;
     return (
       <Card>
         <Card.Header>
@@ -31,11 +30,11 @@ export class FilterComponent extends Component<FilterComponentProps, any> {
           <ToggleButtonGroup
             name="filterMod"
             type="radio"
-            value={this.props.filter.patch}
+            value={config.patch}
             className="float-right"
             size="sm"
             onChange={value => {
-              this.props.patchFilter(value);
+              onPatch(value as ModType);
               this.forceUpdate();
             }}
           >
@@ -55,7 +54,7 @@ export class FilterComponent extends Component<FilterComponentProps, any> {
             <Col className="text-center">
               <Knob
                 max={12000}
-                value={this.props.filter.cutOff}
+                value={config.cutoff}
                 min={0}
                 step={0.1}
                 angleOffset={-125}
@@ -63,7 +62,7 @@ export class FilterComponent extends Component<FilterComponentProps, any> {
                 width={80}
                 height={80}
                 onChange={value => {
-                  this.props.filter.cutOff = value;
+                  onChange({ cutoff: value });
                   this.forceUpdate();
                 }}
               />
@@ -73,13 +72,13 @@ export class FilterComponent extends Component<FilterComponentProps, any> {
               <Knob
                 min={0}
                 max={50}
-                value={this.props.filter.peak}
+                value={config.peak}
                 angleOffset={-125}
                 angleArc={250}
                 width={80}
                 height={80}
                 onChange={value => {
-                  this.props.filter.peak = value;
+                  onChange({ peak: value });
                   this.forceUpdate();
                 }}
               />

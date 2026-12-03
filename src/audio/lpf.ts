@@ -1,4 +1,4 @@
-import { ModType } from './engine';
+import { ModType } from './mod-type';
 
 export class Lpf {
   private filter: BiquadFilterNode;

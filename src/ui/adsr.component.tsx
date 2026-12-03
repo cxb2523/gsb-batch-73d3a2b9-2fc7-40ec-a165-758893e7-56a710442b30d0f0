@@ -1,26 +1,25 @@
 import React, { Component } from 'react';
 import {
   Card,
-  ButtonGroup,
-  Button,
   Col,
   Row,
   ToggleButtonGroup,
   ToggleButton
 } from 'react-bootstrap';
 import Knob from 'react-canvas-knob';
-import { Adsr } from '../audio/adsr';
-import { Vca } from '../audio/vca';
-import { ModType } from '../audio/engine';
+import { ModType } from '../audio/mod-type';
+import { EnvelopeConfig } from '../audio/synth-config';
 
 export interface AdsrComponentProps {
-  adsr: Adsr;
-  vca: Vca;
-  patchVca: Function;
+  envelope: EnvelopeConfig;
+  ampPatch: ModType;
+  onEnvelopeChange: (patch: Partial<EnvelopeConfig>) => void;
+  onAmpPatch: (mode: ModType) => void;
 }
 
 export class AdsrComponent extends Component<AdsrComponentProps, any> {
   render() {
+    const { envelope, ampPatch, onEnvelopeChange, onAmpPatch } = this.props;
     return (
       <Card>
         <Card.Header>
@@ -30,11 +29,11 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
             <ToggleButtonGroup
               name="amp setting"
               type="radio"
-              value={this.props.vca.patch}
+              value={ampPatch}
               className="ml-2"
               size="sm"
               onChange={value => {
-                this.props.patchVca(value);
+                onAmpPatch(value as ModType);
                 this.forceUpdate();
               }}
             >
@@ -52,7 +51,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
             <Col className="text-center">
               <Knob
                 max={4000}
-                value={this.props.adsr.attack}
+                value={envelope.attack}
                 min={0}
                 step={0.1}
                 angleOffset={-125}
@@ -60,7 +59,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
                 width={80}
                 height={80}
                 onChange={value => {
-                  this.props.adsr.attack = value;
+                  onEnvelopeChange({ attack: value });
                   this.forceUpdate();
                 }}
               />
@@ -69,7 +68,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
             <Col className="text-center">
               <Knob
                 max={4000}
-                value={this.props.adsr.decay}
+                value={envelope.decay}
                 min={0}
                 step={0.1}
                 angleOffset={-125}
@@ -77,7 +76,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
                 width={80}
                 height={80}
                 onChange={value => {
-                  this.props.adsr.decay = value;
+                  onEnvelopeChange({ decay: value });
                   this.forceUpdate();
                 }}
               />
@@ -86,7 +85,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
             <Col className="text-center">
               <Knob
                 max={1000}
-                value={this.props.adsr.sustain * 1000}
+                value={envelope.sustain * 1000}
                 min={0}
                 step={0.1}
                 angleOffset={-125}
@@ -94,7 +93,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
                 width={80}
                 height={80}
                 onChange={value => {
-                  this.props.adsr.sustain = value / 1000;
+                  onEnvelopeChange({ sustain: value / 1000 });
                   this.forceUpdate();
                 }}
               />
@@ -103,7 +102,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
             <Col className="text-center">
               <Knob
                 max={4000}
-                value={this.props.adsr.release}
+                value={envelope.release}
                 min={0}
                 step={0.1}
                 angleOffset={-125}
@@ -111,7 +110,7 @@ export class AdsrComponent extends Component<AdsrComponentProps, any> {
                 width={80}
                 height={80}
                 onChange={value => {
-                  this.props.adsr.release = value;
+                  onEnvelopeChange({ release: value });
                   this.forceUpdate();
                 }}
               />

@@ -1,32 +1,35 @@
 import React, { Component } from 'react';
 import {
-  ButtonGroup,
-  Button,
   Card,
+  Button,
   Col,
   Row,
   ToggleButtonGroup,
   ToggleButton
 } from 'react-bootstrap';
 import Knob from 'react-canvas-knob';
-import { Vco } from '../audio/vco';
+import { OscillatorConfig } from '../audio/synth-config';
 
 export interface VcoComponentProps {
-  vco: Vco;
+  /** Which oscillator section this panel controls (0..2). */
+  index: number;
+  config: OscillatorConfig;
+  onChange: (index: number, patch: Partial<OscillatorConfig>) => void;
 }
 export class VcoComponent extends Component<VcoComponentProps, any> {
   render() {
+    const { index, config, onChange } = this.props;
     return (
       <Card className="text-center">
         <Card.Header>
-          VCO
+          VCO {index + 1}
           <Button
-            active={this.props.vco.modIn.gain.value == 1.0}
+            active={config.lfoMod}
             variant="outline-secondary"
             className="float-right"
             size="sm"
             onClick={() => {
-              this.props.vco.lfoMod = !this.props.vco.lfoMod;
+              onChange(index, { lfoMod: !config.lfoMod });
               this.forceUpdate();
             }}
           >
@@ -38,12 +41,12 @@ export class VcoComponent extends Component<VcoComponentProps, any> {
             <Row className="justify-content-center mb-3">
               <ToggleButtonGroup
                 onChange={value => {
-                  this.props.vco.type = value;
+                  onChange(index, { type: value as OscillatorType });
                   this.forceUpdate();
                 }}
                 type="radio"
-                name="waveform"
-                value={this.props.vco.type}
+                name={`waveform-${index}`}
+                value={config.type}
                 size="sm"
               >
                 <ToggleButton value="sawtooth" variant="outline-secondary">
@@ -60,13 +63,13 @@ export class VcoComponent extends Component<VcoComponentProps, any> {
             <Knob
               min={1}
               max={7}
-              value={this.props.vco.octave}
+              value={config.octave}
               angleOffset={-125}
               angleArc={250}
               width={80}
               height={80}
               onChange={value => {
-                this.props.vco.octave = value;
+                onChange(index, { octave: value });
                 this.forceUpdate();
               }}
             />
@@ -74,13 +77,13 @@ export class VcoComponent extends Component<VcoComponentProps, any> {
             <Knob
               min={-500}
               max={500}
-              value={this.props.vco.detune}
+              value={config.detune}
               angleOffset={-125}
               angleArc={250}
               width={80}
               height={80}
               onChange={value => {
-                this.props.vco.detune = value;
+                onChange(index, { detune: value });
                 this.forceUpdate();
               }}
             />
@@ -88,13 +91,13 @@ export class VcoComponent extends Component<VcoComponentProps, any> {
             <Knob
               min={0}
               max={100}
-              value={Math.round(this.props.vco.gain * 100)}
+              value={Math.round(config.gain * 100)}
               angleOffset={-125}
               angleArc={250}
               width={80}
               height={80}
               onChange={value => {
-                this.props.vco.gain = value / 100;
+                onChange(index, { gain: value / 100 });
                 this.forceUpdate();
               }}
             />

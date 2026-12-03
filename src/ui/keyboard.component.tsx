@@ -1,6 +1,6 @@
 import React, { Component } from 'react';
 import { Card } from 'react-bootstrap';
-import './keyboard.component.scss';
+import './keyboard.component.css';
 
 export interface KeyEvent {
   (number): void;
@@ -9,6 +9,30 @@ export interface KeyboardProps {
   keyDown: KeyEvent;
   keyUp: KeyEvent;
 }
+
+interface KeyDefinition {
+  note: number;
+  label: string;
+  kind: 'white-key' | 'black-key';
+}
+
+// The on-screen keyboard uses the same note numbering as PhysicalKeyboard.
+const KEYS: KeyDefinition[] = [
+  { note: 0, label: 'C', kind: 'white-key' },
+  { note: 1, label: 'F', kind: 'black-key' },
+  { note: 2, label: 'V', kind: 'white-key' },
+  { note: 3, label: 'G', kind: 'black-key' },
+  { note: 4, label: 'B', kind: 'white-key' },
+  { note: 5, label: 'N', kind: 'white-key' },
+  { note: 6, label: 'J', kind: 'black-key' },
+  { note: 7, label: 'M', kind: 'white-key' },
+  { note: 8, label: 'K', kind: 'black-key' },
+  { note: 9, label: ',', kind: 'white-key' },
+  { note: 10, label: 'L', kind: 'black-key' },
+  { note: 11, label: '.', kind: 'white-key' },
+  { note: 12, label: '/', kind: 'white-key' }
+];
+
 export class Keyboard extends Component<KeyboardProps, any> {
   constructor(props: KeyboardProps) {
     super(props);
@@ -19,97 +43,29 @@ export class Keyboard extends Component<KeyboardProps, any> {
       <Card>
         <Card.Header>Keys</Card.Header>
         <Card.Body>
-          <div
-            onMouseDown={() => this.props.keyDown(0)}
-            onMouseUp={() => this.props.keyUp(0)}
-            className="keyboard white-key"
-          >
-            C
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(1)}
-            onMouseUp={() => this.props.keyUp(1)}
-            className="keyboard black-key"
-          >
-            F
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(2)}
-            onMouseUp={() => this.props.keyUp(2)}
-            className="keyboard white-key"
-          >
-            V
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(3)}
-            onMouseUp={() => this.props.keyUp(3)}
-            className="keyboard black-key"
-          >
-            G
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(4)}
-            onMouseUp={() => this.props.keyUp(4)}
-            className="keyboard white-key"
-          >
-            B
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(5)}
-            onMouseUp={() => this.props.keyUp(5)}
-            className="keyboard white-key"
-          >
-            N
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(6)}
-            onMouseUp={() => this.props.keyUp(6)}
-            className="keyboard black-key"
-          >
-            J
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(7)}
-            onMouseUp={() => this.props.keyUp(7)}
-            className="keyboard white-key"
-          >
-            M
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(8)}
-            onMouseUp={() => this.props.keyUp(8)}
-            className="keyboard black-key"
-          >
-            K
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(9)}
-            onMouseUp={() => this.props.keyUp(9)}
-            className="keyboard white-key"
-          >
-            ,
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(10)}
-            onMouseUp={() => this.props.keyUp(10)}
-            className="keyboard black-key"
-          >
-            L
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(11)}
-            onMouseUp={() => this.props.keyUp(11)}
-            className="keyboard white-key"
-          >
-            .
-          </div>
-          <div
-            onMouseDown={() => this.props.keyDown(12)}
-            onMouseUp={() => this.props.keyUp(12)}
-            className="keyboard white-key"
-          >
-            /
-          </div>
+          {KEYS.map(key => (
+            <div
+              key={key.note}
+              onMouseDown={event => {
+                // Prevent text selection / focus steal on rapid presses.
+                event.preventDefault();
+                this.props.keyDown(key.note);
+              }}
+              onMouseUp={() => this.props.keyUp(key.note)}
+              // If the pointer leaves the key while the button is held
+              // (e.g. drag off), release this exact note so no voice sticks.
+              onMouseLeave={event => {
+                if (event.buttons === 1) {
+                  this.props.keyUp(key.note);
+                }
+              }}
+              className={`keyboard ${key.kind}`}
+              role="button"
+              aria-label={`key ${key.label}`}
+            >
+              {key.label}
+            </div>
+          ))}
         </Card.Body>
       </Card>
     );

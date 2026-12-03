@@ -20,8 +20,8 @@
   },
   "scripts": {
     "start": "react-scripts start",
-    "build": "react-scripts build",
-    "test": "react-scripts test",
+    "build": "node --openssl-legacy-provider node_modules/react-scripts/scripts/build.js",
+    "test": "react-scripts test --no-watch --runInBand",
     "eject": "react-scripts eject"
   },
   "eslintConfig": {
@@ -34,7 +34,6 @@
     "not op_mini all"
   ],
   "devDependencies": {
-    "@types/webaudioapi": "0.0.27",
-    "node-sass": "^4.11.0"
+    "@types/webaudioapi": "0.0.27"
   }
 }

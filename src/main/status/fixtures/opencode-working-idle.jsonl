@@ -1,0 +1,8 @@
+{"t":0,"d":"\u001b[?1049h\u001b[2J\u001b[H opencode  \u001b[2mbuild\u001b[0m\r\n"}
+{"t":300,"d":"> explain the permission model in this repo\r\n"}
+{"t":800,"d":"⠋ Thinking…\r"}
+{"t":1000,"d":"⠙ Thinking…\r"}
+{"t":1200,"d":"⠹ Thinking…\r"}
+{"t":1400,"d":"⠸ Thinking…\r"}
+{"t":2200,"d":"The repo asks before running shell commands. Users can allow once or allow always.\r\n"}
+{"t":2400,"d":"\u001b[2m(done)\u001b[0m\r\n> "}

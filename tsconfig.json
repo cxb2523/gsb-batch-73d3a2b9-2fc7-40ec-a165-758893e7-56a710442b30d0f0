@@ -1,0 +1,5 @@
+{
+  "files": [],
+  "references": [{ "path": "./tsconfig.node.json" }, { "path": "./tsconfig.web.json" }],
+  "//": "Typecheck with `npm run typecheck` (runs tsc -p on both configs)."
+}

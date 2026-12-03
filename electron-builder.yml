@@ -1,0 +1,42 @@
+# Packaging for Windows, macOS and Linux. Nothing is published or signed by this config.
+# Build locally with:  npm run dist   (or: npx electron-builder --dir  for an unpacked test build)
+appId: dev.agentbase.app
+productName: AgentBase
+copyright: Copyright © 2026 optimusprimefaruki
+directories:
+  output: release
+  buildResources: build
+files:
+  - out/**
+  - build/icon.png
+  - package.json
+  - '!**/*.map'
+  - '!**/{test,tests,__tests__}/**'
+# Native modules and the stdio MCP bridge must live outside the asar archive.
+asar: true
+asarUnpack:
+  - node_modules/node-pty/**
+  - node_modules/better-sqlite3/**
+  - out/main/agentbase-mcp.js
+npmRebuild: false # better-sqlite3 is rebuilt for Electron by postinstall; node-pty uses N-API prebuilds
+icon: build/icon.png
+win:
+  target:
+    - target: nsis
+      arch: [x64, arm64]
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+  hardenedRuntime: true
+linux:
+  category: Development
+  target:
+    - AppImage
+    - deb
+publish: null

@@ -40,7 +40,7 @@ To stop, press Ctrl+C in the launcher window. Do not move the folder while the a
 
 Open Terminal in the app folder and run `sh START.command`. It uses an installed Node.js 22+ or automatically downloads portable Node.js 24 LTS for x64/ARM64. Standard `curl`, `tar` and `sha256sum` (or `shasum`) are required. On macOS you can also make the file executable: `chmod +x START.command`.
 
-If Node.js is already installed, you can run `node launch.mjs --open`. A separate `npm install` is not needed. To run the built-in tests: `node --test lighting-math.test.js export-image.test.js`.
+If Node.js is already installed, you can run `node launch.mjs --open`. A separate `npm install` is not needed. To run the built-in tests (tile math, lifecycle/race rules and a fake-DOM integration pass over `app.js`; no model or GPU required): `npm test`, or `node --test` to discover every `*.test.js` file.
 
 ## Using the app
 

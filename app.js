@@ -1,5 +1,6 @@
-import {exportNativePNG} from './export-image.js';
+import {exportWithPreviewRestore} from './export-image.js';
 import {imageFrame,worldToStage,stageDeltaToWorld,footprintGLSL} from './lighting-math.js';
+import {StudioLifecycle} from './lifecycle.js';
 // Depth gradients and height-field shadow tracing adapted from Dominik Fojcik's
 // codrops-relightning-images (MIT declared in its README). See THIRD-PARTY-NOTICES.md.
 // Multi-light rig, WebGL2 port, spatial view and editor are local prototype work.
@@ -50,10 +51,16 @@ const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferDa
 const loc=n=>gl.getUniformLocation(program,n);const uniforms={};for(const n of ['photo','depth','subjectMask','imageFit','uvRegion','texel','aspect','relief','ambient','finish','invertDepth','original','lights[0]','colors[0]','power[0]','softness[0]','spread[0]','count'])uniforms[n]=loc(n);
 const floatFiltering=gl.getExtension('OES_texture_float_linear');
 let depthSize=[1,1];
-let subjectMatte=null,maskTexture=null,photoTexture=null,depthTexture=null,image=null,depthImage=null,imageVersion=0,selected=1,nextId=4,view='image',handlesVisible=true,original=false,dirty=true,model=null,estimating=false;
-let exporting=false;
+let subjectMatte=null,maskTexture=null,photoTexture=null,depthTexture=null,image=null,depthImage=null,selected=1,nextId=4,view='image',handlesVisible=true,original=false,dirty=true,model=null,estimating=false;
 let currentDepthKind='empty',currentSample=null,queuedDepth=false;
 let state={relief:1,ambient:.35,finish:0,invert:false,lights:[]};
+// Single version + resource lifetime for image switches, depth callbacks,
+// undo/redo and export. All race decisions live in lifecycle.js (unit tested
+// under node --test); here we only supply the GL/URL side effects.
+const session=new StudioLifecycle({
+ disposeTexture:t=>{if(t)gl.deleteTexture(t);},
+ revokeURL:u=>URL.revokeObjectURL(u),
+});
 const light=(id,name,x,y,z,color,intensity=2,softness=.5)=>({id,name,x,y,z,color,intensity,softness:1,spread:1.15,enabled:true});
 const rigs={soft:()=>[light(1,'Key light',-.55,.45,.85,'#fff8ef',1.8,.75),light(2,'Fill light',.8,.25,1.2,'#f0f4ff',.35,.95)],sculpt:()=>[light(1,'Key light',-1,.55,.65,'#fff0d5',3.1,.25),light(2,'Fill light',.9,-.25,1.5,'#dfe9ff',.45,.65),light(3,'Backdrop light',.7,.8,-.6,'#fff5e6',3.5,.3)],split:()=>[light(1,'Warm light',-1,.3,1,'#ff755c',3.4,.5),light(2,'Cool light',1,.4,.8,'#738cff',3.8,.5),light(3,'Backdrop light',.3,-.8,-.5,'#c6d7ff',3,.5)],rim:()=>[light(1,'Key light',-.8,.4,.5,'#ededdd',.7,.2),light(2,'Backdrop light',.9,.7,-.5,'#9bbcff',5,.3),light(3,'Low light',-.4,-1,.3,'#ffb782',1.6,.3)]};
 rigs.rembrandt=()=>[light(1,'Key light',-.9,.85,.75,'#fff4e5',2.1),light(2,'Fill light',.8,.2,1.3,'#eaf0ff',.25)];
@@ -76,7 +83,7 @@ function createSubjectMask(source){
  // brightness-dependent hard ring. It never modifies the source image RGB.
  for(let y=0;y<h;y++)for(let x=0;x<w;x++){let sum=0,weight=0;for(let yy=-1;yy<=1;yy++)for(let xx=-1;xx<=1;xx++){const wt=(xx===0?2:1)*(yy===0?2:1);sum+=coverage[Math.max(0,Math.min(h-1,y+yy))*w+Math.max(0,Math.min(w-1,x+xx))]*wt;weight+=wt;}const i=y*w+x,v=Math.round(sum/weight*255);d[i*4]=v;const t=Math.max(0,Math.min(1,(distance[i]-1)/8));d[i*4+1]=Math.round(t*t*(3-2*t)*255);d[i*4+2]=v;d[i*4+3]=255;}ctx.putImageData(pixels,0,0);return c;
 }
-function texture(source,old,unit){if(unit===0){subjectMatte=createSubjectMask(source);maskTexture=texture(subjectMatte,maskTexture,2);}if(old)gl.deleteTexture(old);const t=gl.createTexture();gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+function texture(source,old,unit){if(unit===0){subjectMatte=createSubjectMask(source);maskTexture=texture(subjectMatte,maskTexture,2);}if(old)session.releaseTexture(old);const t=gl.createTexture();session.trackTexture(t);gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
 if(unit===1 && floatFiltering){
  const c=document.createElement('canvas');c.width=Math.min(1024,source.width);c.height=Math.max(1,Math.round(c.width*source.height/source.width));const ctx=c.getContext('2d');ctx.drawImage(source,0,0,c.width,c.height);const bytes=ctx.getImageData(0,0,c.width,c.height).data,w=c.width,h=c.height;let values=new Float32Array(w*h);for(let y=0;y<h;y++)for(let x=0;x<w;x++)values[y*w+x]=bytes[((h-1-y)*w+x)*4]/255;
  // Extend subject depth through the empty backdrop before computing normals.
@@ -89,12 +96,16 @@ if(unit===1 && floatFiltering){
 }else{gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,source);if(unit===1)depthSize=[source.width,source.height];} gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return t;}
 function loadImage(src){return new Promise((resolve,reject)=>{const im=new Image();im.onload=()=>resolve(im);im.onerror=()=>reject(Error('The image could not be decoded. Try a PNG, JPG or WebP.'));im.src=src;});}
 function depthLabel(kind){currentDepthKind=kind;syncEmptyState();stage.classList.toggle('processing',kind==='relief');renderHandles();$('#depthBadge').textContent={empty:'',prepared:'Depth map included',imported:'Custom depth map',relief:'Original · preparing depth',estimated:'Estimated scene depth'}[kind];$('#depthInfo').textContent={empty:'Upload an image to begin.',prepared:'This sample includes a prepared depth map.',imported:'Your depth map controls the surface. White is near; black is far.',relief:'Your original image stays unchanged until a real depth map is ready.',estimated:'Depth estimated locally from your image. It remains an approximation.'}[kind];}
-function resize(){if(!image||exporting)return;const maxW=stage.clientWidth,maxH=stage.clientHeight;const a=image.width/image.height;let w=maxW,h=maxH;canvas.style.width=w+'px';canvas.style.height=h+'px';const ratio=Math.min(devicePixelRatio,2);canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);dirty=true;}
+function resize(){if(!image||session.exporting)return;const maxW=stage.clientWidth,maxH=stage.clientHeight;const a=image.width/image.height;let w=maxW,h=maxH;canvas.style.width=w+'px';canvas.style.height=h+'px';const ratio=Math.min(devicePixelRatio,2);canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);dirty=true;}
 function status(s){$('#status').textContent=s;}
 function syncEmptyState(){stage.classList.toggle('empty',!image);for(const id of ['export','imageView','spaceView','compare','showHandles'])$('#'+id).disabled=!image;}
 
 function neutralDepth(){const c=document.createElement('canvas');c.width=c.height=1;const x=c.getContext('2d');x.fillStyle='#808080';x.fillRect(0,0,1,1);return c;}
-async function upload(file,isDepth=false){if(!file)return;if(!/^image\/(png|jpeg|webp)$/.test(file.type)){status('Choose a PNG, JPG or WebP image.');return;}const url=URL.createObjectURL(file);let version=imageVersion;if(!isDepth)version=++imageVersion;try{const im=await loadImage(url);if(version!==imageVersion)return;const maxTexture=gl.getParameter(gl.MAX_TEXTURE_SIZE);if(im.width>maxTexture||im.height>maxTexture)throw Error('This device supports images up to '+maxTexture+' px per side. The image was not resized.');if(isDepth){if(!image)return;const a=im.width/im.height,b=image.width/image.height;if(Math.abs(a/b-1)>.03){status('Depth map proportions must match your image.');return;}depthImage=im;depthTexture=texture(im,depthTexture,1);depthLabel('imported');status('Depth map applied. Drag a light to explore the surface.');}else{image=im;currentSample=null;photoTexture=texture(im,photoTexture,0);depthImage=neutralDepth();depthTexture=texture(depthImage,depthTexture,1);depthLabel('relief');setRig('amir');state.relief=1;state.finish=0;state.invert=false;$('#finish').value='0';$('#invert').checked=false;syncSurface();$('#filename').textContent=file.name;status('Image loaded. Preparing scene depth on your device…');resize();window.dispatchEvent(new Event('lightstudio:image-loaded'));estimateDepth();}dirty=true;}catch(e){status(e.message);}finally{URL.revokeObjectURL(url);}}
+async function upload(file,isDepth=false){if(!file)return;if(!/^image\/(png|jpeg|webp)$/.test(file.type)){status('Choose a PNG, JPG or WebP image.');return;}if(session.exporting){status('Export is in progress. Please wait for it to finish.');return;}const url=URL.createObjectURL(file);session.trackObjectURL(url);const previousRevision=session.revision;let revision=previousRevision;if(!isDepth)revision=session.bumpRevision();try{const im=await loadImage(url);if(!session.isCurrent(revision))return;const maxTexture=gl.getParameter(gl.MAX_TEXTURE_SIZE);if(im.width>maxTexture||im.height>maxTexture)throw Error('This device supports images up to '+maxTexture+' px per side. The image was not resized.');if(isDepth){if(!image)return;const a=im.width/im.height,b=image.width/image.height;if(Math.abs(a/b-1)>.03){status('Depth map proportions must match your image.');return;}depthImage=im;depthTexture=texture(im,depthTexture,1);depthLabel('imported');status('Depth map applied. Drag a light to explore the surface.');}else{// Install the new photo, its freshly derived subject mask and a neutral
+ // depth map in one synchronous block: no frame can render the new photo
+ // with the old mask or depth. Every replaced texture is released through
+ // the ledger; the revision sweep is a safety net for any missed handle.
+ image=im;currentSample=null;photoTexture=texture(im,photoTexture,0);depthImage=neutralDepth();depthTexture=texture(depthImage,depthTexture,1);session.releaseRevisionResources(previousRevision);depthLabel('relief');setRig('amir');state.relief=1;state.finish=0;state.invert=false;$('#finish').value='0';$('#invert').checked=false;syncSurface();$('#filename').textContent=file.name;status('Image loaded. Preparing scene depth on your device…');resize();window.dispatchEvent(new Event('lightstudio:image-loaded'));estimateDepth();}dirty=true;}catch(e){status(e.message);}finally{session.revokeObjectURL(url);}}
 function colorRGB(hex){return [1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);}
 function draw(options={}){if(!image||!depthTexture)return;gl.viewport(0,0,canvas.width,canvas.height);gl.useProgram(program);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,photoTexture);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,depthTexture);gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,maskTexture);const u=uniforms;gl.uniform1i(u.photo,0);gl.uniform1i(u.depth,1);gl.uniform1i(u.subjectMask,2);const imageAspect=image.width/image.height,renderAspect=canvas.width/canvas.height;gl.uniform2f(u.imageFit,options.region?1:Math.min(1,imageAspect/renderAspect),options.region?1:Math.min(1,renderAspect/imageAspect));gl.uniform4fv(u.uvRegion,options.region||[0,0,1,1]);gl.uniform2f(u.texel,1/depthSize[0],1/depthSize[1]);gl.uniform1f(u.aspect,image.width/image.height);gl.uniform1f(u.relief,state.relief);gl.uniform1f(u.ambient,state.ambient);gl.uniform1i(u.finish,state.finish);gl.uniform1i(u.invertDepth,state.invert);gl.uniform1i(u.original,original||currentDepthKind==='relief');const active=state.lights.filter(l=>l.enabled);gl.uniform1i(u.count,active.length);const pos=new Float32Array(18),colors=new Float32Array(18),power=new Float32Array(6),soft=new Float32Array(6),spread=new Float32Array(6);active.forEach((l,i)=>{pos.set([l.x,l.y,l.z],i*3);colors.set(colorRGB(l.color),i*3);power[i]=l.intensity;soft[i]=l.softness;spread[i]=l.spread;});gl.uniform3fv(u['lights[0]'],pos);gl.uniform3fv(u['colors[0]'],colors);gl.uniform1fv(u['power[0]'],power);gl.uniform1fv(u['softness[0]'],soft);gl.uniform1fv(u['spread[0]'],spread);gl.drawArrays(gl.TRIANGLES,0,6);}
 function current(){return state.lights.find(l=>l.id===selected);}
@@ -119,20 +130,36 @@ function changeView(v){if(!image)return;view=v;canvas.hidden=v==='space';$('#spa
 $('#imageView').onclick=()=>changeView('image');$('#spaceView').onclick=()=>changeView('space');$('#showHandles').onclick=()=>{handlesVisible=!handlesVisible;$('#showHandles').textContent=handlesVisible?'Hide lights':'Show lights';$('#showHandles').setAttribute('aria-pressed',String(handlesVisible));renderHandles();};
 function compareOn(){original=true;dirty=true;}function compareOff(){original=false;dirty=true;}$('#compare').onpointerdown=e=>{e.target.setPointerCapture(e.pointerId);compareOn();};$('#compare').onpointerup=compareOff;$('#compare').onpointercancel=compareOff;$('#compare').onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();compareOn();}};$('#compare').onkeyup=compareOff;$('#compare').onblur=compareOff;window.addEventListener('blur',compareOff);
 $('#export').onclick=async()=>{
- if(!image||exporting)return;
- const button=$('#export'),old=[canvas.width,canvas.height],previous=original,width=image.width,height=image.height;
- exporting=true;button.disabled=true;document.body.inert=true;original=false;
+ if(!image||session.exporting)return;
+ const button=$('#export'),previous=original,width=image.width,height=image.height;
+ const token=session.beginExport();
+ button.disabled=true;document.body.inert=true;original=false;
  try{
   status('Exporting '+width+' × '+height+' PNG…');
-  const blob=await exportNativePNG({width,height,renderTile:tile=>{
+  // exportWithPreviewRestore saves the preview backing size and restores it
+  // in finally, including when a tile render or PNG encode throws.
+  const blob=await exportWithPreviewRestore({canvas,width,height,renderTile:tile=>{
    canvas.width=tile.width;canvas.height=tile.height;draw({region:tile.region});
    if(gl.isContextLost()||gl.getError()!==gl.NO_ERROR)throw Error('The graphics device could not render the full-resolution image.');
    return canvas;
   },onProgress:(done,total)=>status('Exporting '+width+' × '+height+' · '+Math.round(done/total*100)+'%')});
-  const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download='light-studio-'+width+'x'+height+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(u),60000);
+  const u=URL.createObjectURL(blob);session.trackObjectURL(u);
+  const a=document.createElement('a');a.href=u;a.download='light-studio-'+width+'x'+height+'.png';a.click();setTimeout(()=>session.revokeObjectURL(u),60000);
   status('PNG exported · '+width+' × '+height+' · original resolution');
  }catch(e){console.error(e);status('Export failed. '+e.message+' No smaller image was substituted.');}
- finally{[canvas.width,canvas.height]=old;original=previous;exporting=false;button.disabled=false;document.body.inert=false;resize();dirty=true;}
+ finally{
+  original=previous;
+  button.disabled=false;document.body.inert=false;
+  // Release the export epoch: a depth result parked during the export is
+  // flushed here (version-checked) before the preview is redrawn. Isolate the
+  // flush so a failure installing that texture can never skip preview
+  // restoration below — the canvas size was already restored by the helper.
+  try{session.endExport(token);}catch(e){console.error(e);}
+  // Recompute the preview layout and force a fresh render. The canvas backing
+  // store was already restored by exportWithPreviewRestore; resize() makes the
+  // CSS/backing dimensions agree again even if the stage changed mid-export.
+  resize();dirty=true;
+ }
 };
 let modelPromise=null;
 async function prepareModel(){
@@ -142,15 +169,28 @@ async function prepareModel(){
  return pipeline('depth-estimation','onnx-community/depth-anything-v2-small',{device:'wasm',dtype:'q8',progress_callback:p=>{if(p.status==='progress')status('Preparing depth model · '+Math.round(p.progress||0)+'%');}});})();
  try{model=await modelPromise;return model;}catch(e){modelPromise=null;throw e;}
 }
-async function estimateDepth(){if(!image)return;if(estimating){queuedDepth=true;return;}estimating=true;$('#estimate').disabled=true;$('#retryDepth').hidden=true;const version=imageVersion,source=image;status('Preparing scene depth on this device…');try{
- await prepareModel();const c=document.createElement('canvas');c.width=Math.min(768,source.width);c.height=Math.max(1,Math.round(c.width*source.height/source.width));c.getContext('2d').drawImage(source,0,0,c.width,c.height);status('Estimating depth on this device…');const result=await model(c.toDataURL('image/png'));if(version!==imageVersion)return;while(exporting)await new Promise(resolve=>setTimeout(resolve,50));if(version!==imageVersion)return;depthImage=result.depth.toCanvas();depthTexture=texture(depthImage,depthTexture,1);depthLabel('estimated');window.dispatchEvent(new Event('lightstudio:depth-ready'));status('');dirty=true;
- }catch(e){console.error(e);if(version===imageVersion){status('Depth estimation could not finish. Your original image is unchanged. Try again or restart the app.');$('#retryDepth').hidden=false;}}
+// Install a finished depth result into the live renderer. This runs only for a
+// current revision: either immediately from the delivery callback or once a
+// matching export epoch ends (see StudioLifecycle.endExport).
+function commitDepthResult(result){
+ depthImage=result.depth.toCanvas();
+ depthTexture=texture(depthImage,depthTexture,1);
+ depthLabel('estimated');
+ window.dispatchEvent(new Event('lightstudio:depth-ready'));
+ status('');dirty=true;
+}
+async function estimateDepth(){if(!image)return;if(estimating){queuedDepth=true;return;}estimating=true;$('#estimate').disabled=true;$('#retryDepth').hidden=true;const revision=session.revision,source=image;status('Preparing scene depth on this device…');try{
+ await prepareModel();const c=document.createElement('canvas');c.width=Math.min(768,source.width);c.height=Math.max(1,Math.round(c.width*source.height/source.width));c.getContext('2d').drawImage(source,0,0,c.width,c.height);status('Estimating depth on this device…');const result=await model(c.toDataURL('image/png'));
+ // One gate for every outcome: a result for a superseded image is dropped;
+ // a result arriving during an export is parked and flushed after restore.
+ session.deliverDepth(revision,result,commitDepthResult);
+ }catch(e){console.error(e);if(session.isCurrent(revision)){status('Depth estimation could not finish. Your original image is unchanged. Try again or restart the app.');$('#retryDepth').hidden=false;}}
  finally{estimating=false;$('#estimate').disabled=false;if(queuedDepth){queuedDepth=false;estimateDepth();}}}
 $('#retryDepth').onclick=()=>image?estimateDepth():prepareModel().then(()=>status('Ready. Upload an image to begin.')).catch(e=>{status('Could not prepare depth estimation. Restart the app to repair dependencies.');$('#retryDepth').hidden=false;});
 $('#estimate').onclick=estimateDepth;
-new ResizeObserver(()=>{resize();renderHandles();}).observe(stage);function frame(){if(dirty&&!exporting){draw();if(image&&view==='space')spaceDraw();dirty=false;}requestAnimationFrame(frame);}setRig('amir');syncEmptyState();renderHandles();frame();initializeHistory();status('Preparing local depth model…');prepareModel().then(()=>{if(!image)status('Ready. Upload an image to begin.');}).catch(e=>{console.error(e);if(!image){status('Could not prepare depth estimation. Restart the app to repair dependencies.');$('#retryDepth').hidden=false;}});
+new ResizeObserver(()=>{resize();renderHandles();}).observe(stage);function frame(){if(dirty&&!session.exporting){draw();if(image&&view==='space')spaceDraw();dirty=false;}requestAnimationFrame(frame);}setRig('amir');syncEmptyState();renderHandles();frame();initializeHistory();status('Preparing local depth model…');prepareModel().then(()=>{if(!image)status('Ready. Upload an image to begin.');}).catch(e=>{console.error(e);if(!image){status('Could not prepare depth estimation. Restart the app to repair dependencies.');$('#retryDepth').hidden=false;}});
 // Read-only diagnostics for local verification.
-window.lightStudio={getState:()=>structuredClone({...state,depthKind:currentDepthKind,view,imageSize:image?[image.width,image.height]:null}),getRenderError:()=>gl.getError(),getDepthDataURL:()=>{if(!depthImage)return null;const c=document.createElement('canvas');c.width=depthImage.width;c.height=depthImage.height;c.getContext('2d').drawImage(depthImage,0,0);return c.toDataURL('image/png');}};
+window.lightStudio={getState:()=>structuredClone({...state,depthKind:currentDepthKind,view,imageSize:image?[image.width,image.height]:null,revision:session.revision,exporting:session.exporting}),getRenderError:()=>gl.getError(),getDepthDataURL:()=>{if(!depthImage)return null;const c=document.createElement('canvas');c.width=depthImage.width;c.height=depthImage.height;c.getContext('2d').drawImage(depthImage,0,0);return c.toDataURL('image/png');},lifecycle:session};
 
 function initializeHistory(){
  const capture=()=>({state:structuredClone(state),selected,image,depthImage,currentSample,kind:currentDepthKind,filename:$('#filename').textContent});
@@ -158,7 +198,10 @@ function initializeHistory(){
  let entries=[capture()],cursor=0,restoring=false;
  const buttons=()=>{$('#undo').disabled=cursor===0;$('#redo').disabled=cursor===entries.length-1;};
  const commit=()=>{if(restoring)return;const snapshot=capture();if(same(entries[cursor],snapshot))return;entries.splice(cursor+1);entries.push(snapshot);if(entries.length>60)entries.shift();cursor=entries.length-1;for(const b of document.querySelectorAll('[data-look]'))b.classList.toggle('active',JSON.stringify(rigs[b.dataset.look]())===JSON.stringify(state.lights));buttons();};
- const restore=direction=>{commit();const next=cursor+direction;if(next<0||next>=entries.length)return;restoring=true;cursor=next;const snap=entries[cursor];imageVersion++;state=structuredClone(snap.state);selected=snap.selected;nextId=Math.max(0,...state.lights.map(l=>l.id))+1;image=snap.image;depthImage=snap.depthImage;currentSample=snap.currentSample;$('#filename').textContent=snap.filename;if(image){photoTexture=texture(image,photoTexture,0);depthTexture=texture(depthImage,depthTexture,1);}depthLabel(snap.kind);$('#finish').value=String(state.finish);$('#invert').checked=state.invert;syncSurface();renderEditor();syncEmptyState();resize();dirty=true;for(const b of document.querySelectorAll('[data-look]'))b.classList.toggle('active',JSON.stringify(rigs[b.dataset.look]())===JSON.stringify(state.lights));restoring=false;buttons();};
+ const restore=direction=>{if(session.exporting)return;commit();const next=cursor+direction;if(next<0||next>=entries.length)return;restoring=true;cursor=next;const snap=entries[cursor];const previousRevision=session.revision;const revision=session.bumpRevision();state=structuredClone(snap.state);selected=snap.selected;nextId=Math.max(0,...state.lights.map(l=>l.id))+1;image=snap.image;depthImage=snap.depthImage;currentSample=snap.currentSample;$('#filename').textContent=snap.filename;if(image){photoTexture=texture(image,photoTexture,0);depthTexture=texture(depthImage,depthTexture,1);}// Release textures still owned by the superseded generation (e.g. the
+ // previous photo when restoring the empty initial entry); the swap above
+ // already released the singleton handles in the normal case.
+ session.releaseRevisionResources(previousRevision);depthLabel(snap.kind);$('#finish').value=String(state.finish);$('#invert').checked=state.invert;syncSurface();renderEditor();syncEmptyState();resize();dirty=true;for(const b of document.querySelectorAll('[data-look]'))b.classList.toggle('active',JSON.stringify(rigs[b.dataset.look]())===JSON.stringify(state.lights));restoring=false;buttons();};
  $('#undo').onclick=()=>restore(-1);$('#redo').onclick=()=>restore(1);
  document.addEventListener('change',e=>{if(e.target.matches('input:not([type=file]),select'))commit();});
  document.addEventListener('pointerup',e=>{if(e.target.closest('.handle'))commit();});

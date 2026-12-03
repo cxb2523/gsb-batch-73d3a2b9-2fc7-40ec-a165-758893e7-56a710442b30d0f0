@@ -19,3 +19,18 @@ export async function exportNativePNG({width,height,renderTile,onProgress=()=>{}
   return blob;
  }finally{output.width=output.height=1;}
 }
+// Drive a tiled export through the shared preview canvas. The tile callback
+// temporarily resizes that canvas to each tile; this wrapper saves the preview
+// backing size first and restores it in `finally` on every exit path, so a
+// thrown render or encode error can never leave the preview small or blank.
+// `encode` defaults to exportNativePNG but is injectable for node:test fakes.
+export async function exportWithPreviewRestore({canvas,width,height,renderTile,onProgress=()=>{},encode=exportNativePNG}){
+ if(!canvas)throw Error('exportWithPreviewRestore requires a canvas.');
+ const previewWidth=canvas.width,previewHeight=canvas.height;
+ try{
+  return await encode({width,height,renderTile,onProgress});
+ }finally{
+  canvas.width=previewWidth;
+  canvas.height=previewHeight;
+ }
+}

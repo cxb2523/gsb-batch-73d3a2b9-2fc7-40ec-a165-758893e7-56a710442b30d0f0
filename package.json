@@ -8,6 +8,6 @@
   },
   "scripts": {
     "start": "node launch.mjs --open",
-    "test": "node --test lighting-math.test.js export-image.test.js"
+    "test": "node --test lighting-math.test.js export-image.test.js lifecycle.test.js app-lifecycle.test.js"
   }
 }

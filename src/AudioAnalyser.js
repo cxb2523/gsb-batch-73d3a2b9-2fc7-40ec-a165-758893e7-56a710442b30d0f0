@@ -13,9 +13,24 @@ class AudioAnalyser extends Component {
       window.webkitAudioContext)();
     this.analyser = this.audioContext.createAnalyser();
     this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
-    this.source = this.audioContext.createMediaStreamSource(this.props.audio);
-    this.source.connect(this.analyser);
+    this.connectSource(this.props.audio);
     this.rafId = requestAnimationFrame(this.tick);
+  }
+
+  componentDidUpdate(prevProps) {
+    if (prevProps.audio !== this.props.audio) {
+      // The stream was replaced: drop the old connection and rebuild
+      // the source from the new stream so we never read a stale one.
+      this.connectSource(this.props.audio);
+    }
+  }
+
+  connectSource(audio) {
+    if (this.source) {
+      this.source.disconnect();
+    }
+    this.source = this.audioContext.createMediaStreamSource(audio);
+    this.source.connect(this.analyser);
   }
 
   tick() {
@@ -28,6 +43,9 @@ class AudioAnalyser extends Component {
     cancelAnimationFrame(this.rafId);
     this.analyser.disconnect();
     this.source.disconnect();
+    // Release the AudioContext we created so repeated start/stop
+    // cycles do not accumulate audio contexts.
+    this.audioContext.close();
   }
 
   render() {

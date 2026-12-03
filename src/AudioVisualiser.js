@@ -6,13 +6,25 @@ class AudioVisualiser extends Component {
     this.canvas = React.createRef();
   }
 
+  componentDidMount() {
+    this.draw();
+  }
+
   componentDidUpdate() {
     this.draw();
   }
 
   draw() {
     const { audioData } = this.props;
+    // Nothing to draw (yet): skip safely instead of dividing by zero
+    // or touching the canvas with no data.
+    if (!audioData || audioData.length === 0) {
+      return;
+    }
     const canvas = this.canvas.current;
+    if (!canvas) {
+      return;
+    }
     const height = canvas.height;
     const width = canvas.width;
     const context = canvas.getContext('2d');

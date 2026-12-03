@@ -70,10 +70,17 @@ audio.start()
 
 ### Export multiple audio as single wav file
 
+Each audio created against the offline context keeps its own `db`, `fadeIn`,
+`fadeOut` and `noiseReduction` settings; mixing happens on the Web Audio graph,
+so the rendered WAV is exactly the sum of the configured sources. Every source
+must have finished `load()` before exporting — otherwise `exportOfflineAudio`
+rejects instead of emitting a silent segment.
+
 ```ts
 import { createAudio, createOfflineAudioContext, downloadOfflineAudio } from 'modern-audio'
 
-// 10s duration
+// 10s duration, 2 channels. The WAV keeps the rendered channel count, so
+// `createOfflineAudioContext(10, 1)` produces a mono file.
 const context = createOfflineAudioContext(10)
 
 const audio = createAudio('./test/assets/audio.mp3', context)
@@ -94,10 +101,14 @@ audio1.set('fadeIn', 0)
 audio1.set('fadeOut', 0)
 audio1.set('noiseReduction', false)
 
-// onclick after call
+// Start each source on the offline timeline (optional: export starts loaded
+// instances at 0 if you never called start()).
 audio.start()
-audio1.start()
-downloadOfflineAudio(context)
+audio1.start(2) // second source joins at 2s
+
+// Render, write the WAV and download it.
+await downloadOfflineAudio(context, 'mix')
+// or: const blob = await exportOfflineAudio(context)
 ```
 
 ### Web custom component

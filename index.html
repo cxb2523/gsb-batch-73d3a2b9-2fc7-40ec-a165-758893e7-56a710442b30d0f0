@@ -511,10 +511,53 @@ const strength = c => armyOf(c) + Math.max(0, G.gold[c]) * 40 + incomeOf(c) * 12
 const devCost = i => Math.max(20, Math.round(baseOf(G.pop[i], P[i].eco) * 5 * (G.dev[i] + 1)));
 const canDev = i => G.dev[i] < MAXDEV && G.devT[i] === 0;
 function recruitMax(i) { return Math.max(0, Math.floor(G.pop[i] * 1e6 * 0.01 * G.stab[i] / 100 / 100) * 100 - G.recd[i]); }
-function availAt(i) { let a = G.army[i]; for (const o of G.orders) if (o.from === i && o.c === G.owner[i]) a -= o.n; return a; }
-function availShips(i) { let a = G.fleet[i]; for (const o of G.orders) if (o.naval && o.from === i && o.c === G.owner[i]) a -= o.ships; return a; }
+// soldiers already reserved by orders issued at this province are not free to order again; never report a negative pool
+function availAt(i) { let a = G.army[i]; for (const o of G.orders) if (o.from === i && o.c === G.owner[i]) a -= Math.max(0, o.n || 0); return Math.max(0, a); }
+function availShips(i) { let a = G.fleet[i]; for (const o of G.orders) if (o.naval && o.from === i && o.c === G.owner[i]) a -= Math.max(0, o.ships || 0); return Math.max(0, a); }
 function defMult(i) { return 1.1 + (G.cap[G.owner[i]] === i ? 0.15 : 0); }
 function note(html, cls) { G.log.push({ t: G.turn, h: html, c: cls || '' }); if (G.log.length > 80) G.log.shift(); }
+// an army may enter its own land or a nation it is at war with; never a nation it is allied with
+const canEnter = (c, i) => { const o = G.owner[i]; return o === c || (atWar(c, o) && !allied(c, o)); };
+const orderLegal = o => !!G.alive[o.c] && G.owner[o.from] === o.c && canEnter(o.c, o.to);
+// an action spent this turn on an order that is now cancelled comes back, never above the cap
+function refundAction(c) { if (G && c === G.player && G.alive[c]) G.mp = Math.min(maxMP(c), G.mp + 1); }
+// diplomacy changes mid-turn (war declared, peace signed, an ally called in) change who an army may
+// cross. Every pending order and every march is re-judged against the new map here, so nobody walks
+// into land that has just become friendly or through land that has just stopped being hostile.
+function reconcileArmies() {
+  if (!G) return;
+  releaseLostMarches();
+  // 1) standing orders: drop those that can no longer legally arrive, and give the soldier back
+  const keepOrders = [];
+  for (const o of G.orders) {
+    const targetOK = canEnter(o.c, o.to);
+    if (orderLegal(o) && targetOK) { keepOrders.push(o); continue; }
+    if (o.c === G.player && !o.free) refundAction(o.c);   // a free march step was never paid for; anything else gets its action back
+    if (o.c === G.player) note(`The order from ${esc(P[o.from].name)} to ${esc(P[o.to].name)} was cancelled: the road is no longer open.`, 'war');
+  }
+  G.orders = keepOrders;
+  // 2) marches: an already-arrived column is untouched; any other is re-routed from where it stands or released
+  const keepMarches = [];
+  for (const m of G.marches) {
+    if (G.owner[m.at] !== m.c || !G.alive[m.c]) continue;   // the army is gone; nothing to release
+    if (m.at === m.dest) { keepMarches.push(m); continue; }   // it already arrived; updateMarches will announce it
+    const step = G.orders.find(o => o.m === m.id);
+    if (step && canEnter(m.c, step.to)) {
+      // the step already ordered is still legal, so keep walking it; only the rest of the plan may shift
+      const rest = pathTo(step.to, m.dest, m.c);
+      if (rest) { m.path = [m.at].concat(rest); m.next = step.to; m.sent = true; keepMarches.push(m); continue; }
+    }
+    m.sent = false;   // no live step: it will be planned afresh at the start of the next turn
+    const path = pathTo(m.at, m.dest, m.c);
+    if (!path) {
+      if (m.c === G.player) note(`The march to <b>${esc(P[m.dest].name)}</b> was called off: the new borders leave no open road.`, 'war');
+      continue;   // the army stays where it is; its men were never spent and are free again
+    }
+    m.path = path; m.next = path[1]; keepMarches.push(m);
+    if (m.c === G.player) note(`The march to <b>${esc(P[m.dest].name)}</b> was re-planned along the new borders.`, '');
+  }
+  G.marches = keepMarches;
+}
 
 // ============================================================ diplomacy
 let pendingEvents = [];
@@ -526,6 +569,7 @@ function declareWar(a, b) {
   setRel(a, b, Math.min(relOf(a, b) - 50, -60));
   const mine = a === G.player || b === G.player;
   note(`<b>${cname(a)}</b> declared war on <b>${cname(b)}</b>.`, mine ? 'war' : '');
+  reconcileArmies();
   if (b === G.player && a !== G.player) pendingEvents.push({ type: 'wardecl', from: a });
   for (let c = 0; c < NC; c++) if (c !== a && c !== b && G.alive[c] && relOf(c, b) > 20) addRel(c, a, -6);
   for (const z of alliesOf(b)) {
@@ -540,15 +584,17 @@ function joinWar(z, foe, ally) {
   G.wars.set(pk(z, foe), { s: G.turn, last: G.turn });
   setRel(z, foe, Math.min(relOf(z, foe) - 40, -50));
   note(`<b>${cname(z)}</b> joined the war against <b>${cname(foe)}</b> to defend ${cname(ally)}.`, (z === G.player || foe === G.player) ? 'war' : '');
+  reconcileArmies();
 }
 function makePeace(a, b) {
   if (!G.wars.delete(pk(a, b))) return;
   G.truces.set(pk(a, b), 10);
   setRel(a, b, Math.max(relOf(a, b) + 25, -35));
   note(`<b>${cname(a)}</b> and <b>${cname(b)}</b> signed a peace treaty.`, (a === G.player || b === G.player) ? 'good' : '');
+  reconcileArmies();
 }
-function formAlliance(a, b) { G.allies.add(pk(a, b)); addRel(a, b, 15); note(`<b>${cname(a)}</b> and <b>${cname(b)}</b> formed an alliance.`, (a === G.player || b === G.player) ? 'good' : ''); }
-function breakAlliance(a, b) { if (G.allies.delete(pk(a, b))) { addRel(a, b, -35); note(`The alliance between <b>${cname(a)}</b> and <b>${cname(b)}</b> has ended.`, (a === G.player || b === G.player) ? 'war' : ''); } }
+function formAlliance(a, b) { G.allies.add(pk(a, b)); if (G.wars.delete(pk(a, b))) G.truces.delete(pk(a, b)); addRel(a, b, 15); note(`<b>${cname(a)}</b> and <b>${cname(b)}</b> formed an alliance.`, (a === G.player || b === G.player) ? 'good' : ''); reconcileArmies(); }
+function breakAlliance(a, b) { if (G.allies.delete(pk(a, b))) { addRel(a, b, -35); note(`The alliance between <b>${cname(a)}</b> and <b>${cname(b)}</b> has ended.`, (a === G.player || b === G.player) ? 'war' : ''); reconcileArmies(); } }
 function eliminate(x, by, gaveUp) {
   G.alive[x] = 0;
   for (const k of [...G.wars.keys()]) if (Math.floor(k / NC) === x || k % NC === x) G.wars.delete(k);
@@ -678,10 +724,19 @@ function navalClash(c, t, g) {
 }
 function resolveMoves() {
   const arr = new Map();
+  // men still physically in each province, so two orders from one province can never take the same soldier twice
+  const pool = new Map();
+  // every order is judged again here: the war map may have changed since it was issued
   for (const o of G.orders) {
-    if (!G.alive[o.c] || G.owner[o.from] !== o.c) continue;
-    const n = Math.min(o.n, G.army[o.from]), sh = o.naval ? Math.min(o.ships, G.fleet[o.from]) : 0;
+    if (!orderLegal(o)) {
+      if (o.c === G.player) note(`The order from ${esc(P[o.from].name)} to ${esc(P[o.to].name)} was called off: the road is no longer open.`, 'war');
+      continue;
+    }
+    const haveMen = pool.has(o.from) ? pool.get(o.from) : G.army[o.from];
+    const n = Math.max(0, Math.min(o.n, haveMen));
+    const sh = o.naval ? Math.min(o.ships, G.fleet[o.from]) : 0;
     if (o.naval ? sh <= 0 : n <= 0) continue;
+    pool.set(o.from, haveMen - n);
     G.army[o.from] -= n; G.fleet[o.from] -= sh;
     if (!arr.has(o.to)) arr.set(o.to, new Map());
     const m = arr.get(o.to); if (!m.has(o.c)) m.set(o.c, { c: o.c, n: 0, src: [], sea: true, ships: 0, fsrc: [] });
@@ -698,8 +753,12 @@ function resolveMoves() {
       if (!G.alive[c]) continue;
       const cur = G.owner[t];
       if (cur === c) { G.army[t] += g.n; shipsHome(g); }
-      else if (atWar(c, cur)) { if (g.ships > 0) navalClash(c, t, g); if (g.n > 0) battle(c, t, g); shipsHome(g); }
-      else { for (const [f, n] of g.src) if (G.owner[f] === c) G.army[f] += n; shipsHome(g); }
+      else if (atWar(c, cur) && !allied(c, cur)) { if (g.ships > 0) navalClash(c, t, g); if (g.n > 0) battle(c, t, g); shipsHome(g); }
+      else {   // the target changed hands mid-turn and is no longer hostile: march home, but do not vanish
+        for (const [f, n] of g.src) if (G.owner[f] === c) G.army[f] += n;
+        shipsHome(g);
+        if (c === G.player) note(`Your army turned back from <b>${esc(P[t].name)}</b>: it is no longer at war there.`, 'war');
+      }
     }
   }
 }
@@ -740,19 +799,39 @@ function instantMove(f, d, n) {
 function startMarch(from, dest, n, path, free) {
   const pl = G.player, ord = { c: pl, from, to: path[1], n };
   if (free) ord.free = true;
-  if (path.length > 2) { const id = G.mid++; ord.m = id; G.marches.push({ id, at: from, next: path[1], dest, n, path, sent: true }); }
+  if (path.length > 2) { const id = G.mid++; ord.m = id; G.marches.push({ id, at: from, next: path[1], dest, n, path, sent: true, c: pl, ...(free ? { free: true } : {}) }); }
   G.orders.push(ord);
 }
 function updateMarches() {
   const pl = G.player, keep = [];
   if (pl >= 0 && G.alive[pl]) for (const m of G.marches) {
     if (!m.sent) { keep.push(m); continue; }
-    if (G.owner[m.next] === pl) {
-      m.at = m.next; m.n = Math.min(m.n, G.army[m.at]);
-      if (m.n <= 0) continue;
-      if (m.at === m.dest) { note(`Your army of ${fmt(m.n)} reached <b>${esc(P[m.dest].name)}</b>.`, 'me'); continue; }
-      keep.push(m);
-    } else note(`The march to <b>${esc(P[m.dest].name)}</b> was stopped at ${esc(P[m.next].name)}.`, 'war');
+    const step = m.next;   // the province this column's step order marched into
+    const arrived = step != null && G.owner[step] === m.c;
+    m.sent = false;   // the column takes one province per resolve; the next step is planned afresh
+    if (!arrived) {   // the step was fought over and not taken: the column stops where it is
+      note(`The march to <b>${esc(P[m.dest].name)}</b> was stopped at <b>${esc(P[step != null ? step : m.at].name)}</b>.`, 'war');
+      continue;
+    }
+    m.at = step;
+    // the rest of the walk, starting from the province just reached; the next step is re-planned at turn start
+    const k = Array.isArray(m.path) ? m.path.indexOf(step) : -1;
+    if (k >= 0) { m.path = m.path.slice(k); m.next = m.path[1] != null ? m.path[1] : m.at; }
+    if (G.army[m.at] <= 0) { note(`The army marching to <b>${esc(P[m.dest].name)}</b> was destroyed at <b>${esc(P[m.at].name)}</b>.`, 'war'); continue; }
+    if (m.at === m.dest) { note(`Your army of ${fmt(Math.min(m.n, G.army[m.at]))} reached <b>${esc(P[m.dest].name)}</b>.`, 'me'); continue; }
+    keep.push(m);
+  }
+  G.marches = keep;
+}
+// a march whose staging province was taken from under it must not linger: its men are already released
+// (they were never removed from the army), so only the walk itself is dropped, with a line in the log
+function releaseLostMarches() {
+  if (!G) return;
+  const pl = G.player;
+  const keep = [];
+  for (const m of G.marches) {
+    if (G.owner[m.at] === m.c && G.alive[m.c]) { keep.push(m); continue; }
+    if (m.c === pl) note(`The march to <b>${esc(P[m.dest].name)}</b> was lost: ${esc(P[m.at].name)} changed hands.`, 'war');
   }
   G.marches = keep;
 }
@@ -763,7 +842,7 @@ function planMarches() {
     if (G.owner[m.at] !== pl) continue;
     const path = pathTo(m.at, m.dest, pl), n = Math.min(m.n, availAt(m.at));
     if (!path) { note(`No route is left to <b>${esc(P[m.dest].name)}</b>. The march was called off.`, 'war'); continue; }
-    if (n <= 0) continue;
+    if (n <= 0) { note(`The march to <b>${esc(P[m.dest].name)}</b> was called off: no soldiers are free at ${esc(P[m.at].name)}.`, 'war'); continue; }
     m.path = path; m.next = path[1]; m.n = n; m.sent = true;
     G.orders.push({ c: pl, from: m.at, to: m.next, n, m: m.id, free: true }); keep.push(m);
   }
@@ -920,9 +999,9 @@ function endTurn() {
   UI.move = null; UI.pickFrom = -1; UI.pickNaval = -1; cv.classList.remove('aim');
   if (g.phase !== 1) {
     pendingEvents = []; tally = { won: 0, lost: 0 };
-    resolveMoves();   // your armies move and fight
+    resolveMoves();   // your armies move and fight; each order is re-judged against today's war map
     if (twoPhase) {   // at war the enemy now waits: do what you like, then press End turn to let it answer
-      g.phase = 1; updateMarches(); mapDirty = true; save(); refresh();
+      g.phase = 1; updateMarches(); reconcileArmies(); mapDirty = true; save(); refresh();
       toast('Your moves are carried out. Now the enemy moves when you press End turn. Recruit, build or talk first.');
       if (tally.won || tally.lost) toast(`${tally.won ? tally.won + (tally.won > 1 ? ' provinces' : ' province') + ' captured' : ''}${tally.won && tally.lost ? ', ' : ''}${tally.lost ? tally.lost + (tally.lost > 1 ? ' provinces' : ' province') + ' lost' : ''}.`);
       return;
@@ -938,7 +1017,7 @@ function enemyMoves(g) {
   const seq = []; for (let c = 0; c < NC; c++) if (g.alive[c] && c !== g.player) seq.push(c);
   seq.sort(() => rnd() - 0.5);
   if (!g.tut) for (const c of seq) if (g.alive[c]) aiTurn(c, lists[c].filter(i => g.owner[i] === c));   // the tutorial world stands still
-  resolveMoves(); updateMarches();
+  resolveMoves(); updateMarches(); reconcileArmies();   // AI peace/war mid-sequence is re-judged; marches may have been re-routed
   for (let i = 0; i < NP; i++) { if (g.pend[i]) { g.army[i] += g.pend[i]; g.pend[i] = 0; } if (g.pendF[i]) { g.fleet[i] += g.pendF[i]; g.pendF[i] = 0; } g.recd[i] = 0; }
   // economy
   const inc = new Float64Array(NC), arm = new Float64Array(NC);
@@ -1002,28 +1081,89 @@ function showEnd() {
 
 // ============================================================ save / load
 // Two save slots. The game saves itself into the slot it was started in (or last saved to) at the start of every turn.
-const SLOTS = 2, KEY = 'borders-crowns-save-v2-slot';
+// A save carries the armies, the pending orders, the marches, the diplomacy tables and the turn phase, so a
+// reload picks up exactly where the turn was left: nothing is resolved twice and no order is lost.
+const SLOTS = 2, KEY = 'borders-crowns-save-v2-slot', SAVE_V = 2;
 const slotKey = s => KEY + (s + 1);
-function readSlot(s) { try { const t = localStorage.getItem(slotKey(s)); const v = t ? JSON.parse(t) : null; return v && v.v === 2 && v.np === NP && v.nc === NC ? v : null; } catch (e) { return null; } }
+const isArr = (a, n) => !!a && typeof a.length === 'number' && a.length === n;
+const isIntArr = (a, n, lo, hi) => { if (!isArr(a, n)) return false;
+  for (let k = 0; k < n; k++) { const v = a[k]; if (typeof v !== 'number' || !Number.isFinite(v) || Math.round(v) !== v || v < lo || v > hi) return false; } return true; };
+const isNumArr = (a, n) => { if (!isArr(a, n)) return false; for (let k = 0; k < n; k++) { const v = a[k]; if (typeof v !== 'number' || !Number.isFinite(v)) return false; } return true; };
+function isValidSave(v) {
+  if (!v || typeof v !== 'object' || v.v !== SAVE_V || v.np !== NP || v.nc !== NC) return false;
+  // province-sized arrays
+  if (!isIntArr(v.owner, NP, 0, NC - 1) || !isIntArr(v.army, NP, 0, 2147483647) || !isIntArr(v.fleet, NP, 0, 32767) ||
+      !isIntArr(v.pendF, NP, 0, 32767) || !isIntArr(v.dev, NP, 0, 255) || !isIntArr(v.devT, NP, 0, 255) ||
+      !isIntArr(v.stab, NP, 0, 255) || !isIntArr(v.pend, NP, 0, 2147483647) || !isIntArr(v.recd, NP, 0, 2147483647)) return false;
+  if (!isNumArr(v.pop, NP)) return false;
+  // nation-sized arrays
+  if (!isNumArr(v.gold, NC) || !isNumArr(v.aggr, NC)) return false;
+  if (!isIntArr(v.alive, NC, 0, 1) || !isIntArr(v.cap, NC, 0, NP - 1) || !isIntArr(v.prov0, NC, 0, NP) || !isIntArr(v.lostCap, NC, 0, 1)) return false;
+  if (!isIntArr(v.rel, NC * NC, -128, 127)) return false;
+  if (!Number.isInteger(v.turn) || v.turn < 1 || !Number.isInteger(v.player) || v.player < 0 || v.player >= NC) return false;
+  if (v.phase !== 0 && v.phase !== 1) return false;
+  if (!Number.isInteger(v.mp) || v.mp < 0 || v.mp > 999) return false;
+  if (!Array.isArray(v.wars) || !Array.isArray(v.allies) || !Array.isArray(v.truces)) return false;
+  const keyOK = k => Number.isInteger(k) && k >= 0 && k < NC * NC;
+  for (const w of v.wars) { if (!Array.isArray(w) || !keyOK(w[0]) || Math.floor(w[0] / NC) === w[0] % NC || !w[1] || !Number.isInteger(w[1].s)) return false; }
+  for (const k of v.allies) if (!keyOK(k)) return false;
+  for (const t of v.truces) { if (!Array.isArray(t) || !keyOK(t[0]) || !Number.isInteger(t[1]) || t[1] < 0) return false; }
+  const provOK = p => Number.isInteger(p) && p >= 0 && p < NP;
+  if (v.orders != null) { if (!Array.isArray(v.orders)) return false;
+    for (const o of v.orders) { if (!o || !Number.isInteger(o.c) || o.c < 0 || o.c >= NC || !provOK(o.from) || !provOK(o.to) ||
+      typeof o.n !== 'number' || !Number.isFinite(o.n) || o.n < 0 || (o.naval && (typeof o.ships !== 'number' || !Number.isFinite(o.ships)))) return false; } }
+  if (v.marches != null) { if (!Array.isArray(v.marches)) return false;
+    for (const m of v.marches) { if (!m || !Number.isInteger(m.id) || !provOK(m.at) || !provOK(m.dest) ||
+      typeof m.n !== 'number' || !Number.isFinite(m.n) || (m.path != null && !Array.isArray(m.path)) || (m.path != null && m.path.some(p => !provOK(p))) || (m.path != null && m.path.length < 2)) return false; } }
+  if (v.log != null && !Array.isArray(v.log)) return false;
+  return true;
+}
+function readSlot(s) {
+  try {
+    const t = localStorage.getItem(slotKey(s));
+    if (!t) return null;
+    const v = JSON.parse(t);
+    return isValidSave(v) ? v : null;   // a corrupt or version-mismatched slot reads as empty, never as a crash
+  } catch (e) { return null; }
+}
 function saveTo(s) { try { localStorage.setItem(slotKey(s), JSON.stringify(serialize())); return true; } catch (e) { return false; } }
 function clearSlot(s) { try { localStorage.removeItem(slotKey(s)); } catch (e) { /* storage may be unavailable */ } }
 function save() { if (G && G.slot >= 0) saveTo(G.slot); }
 const slotText = s => { const v = readSlot(s); return v ? `${CN[v.player].name}, turn ${v.turn}` : 'empty'; };
 function serialize() {
   const g = G;
-  return { v: 2, np: NP, nc: NC, slot: g.slot, turn: g.turn, player: g.player, mp: g.mp, over: g.over, won: g.won, spectate: !!g.spectate,
+  return { v: SAVE_V, np: NP, nc: NC, slot: g.slot, turn: g.turn, player: g.player, mp: g.mp, over: !!g.over, won: !!g.won, spectate: !!g.spectate, phase: g.phase,
     owner: Array.from(g.owner), army: Array.from(g.army), fleet: Array.from(g.fleet), pendF: Array.from(g.pendF), dev: Array.from(g.dev), devT: Array.from(g.devT), stab: Array.from(g.stab),
     pop: Array.from(g.pop, v => +v.toFixed(4)), pend: Array.from(g.pend), recd: Array.from(g.recd), gold: Array.from(g.gold, v => +v.toFixed(2)), alive: Array.from(g.alive), cap: Array.from(g.cap),
-    aggr: Array.from(g.aggr, v => +v.toFixed(3)), prov0: Array.from(g.prov0), rel: Array.from(g.rel), wars: [...g.wars], allies: [...g.allies], truces: [...g.truces], orders: g.orders, log: g.log.slice(-40), marches: g.marches, mid: g.mid, dp: g.dp, phase: g.phase, lostCap: Array.from(g.lostCap) };
+    aggr: Array.from(g.aggr, v => +v.toFixed(3)), prov0: Array.from(g.prov0), rel: Array.from(g.rel),
+    wars: [...g.wars].map(([k, w]) => [k, { s: w && w.s != null ? w.s : g.turn, last: w && w.last != null ? w.last : g.turn }]),
+    allies: [...g.allies], truces: [...g.truces],
+    // pending orders and marches are stored as plain data, so a reload replays them once, exactly as issued
+    orders: g.orders.map(o => ({ c: o.c, from: o.from, to: o.to, n: o.n, ...(o.naval ? { ships: o.ships, naval: true } : {}), ...(o.m != null ? { m: o.m } : {}), ...(o.free ? { free: true } : {}) })),
+    log: g.log.slice(-40).map(l => ({ t: l.t, h: String(l.h), c: String(l.c || '') })),
+    marches: g.marches.map(m => ({ id: m.id, at: m.at, next: m.next, dest: m.dest, n: m.n, path: Array.isArray(m.path) ? m.path.slice() : [], sent: false, c: m.c, ...(m.free ? { free: true } : {}) })),
+    mid: g.mid || 1, dp: g.dp != null ? g.dp : 1, lostCap: Array.from(g.lostCap) };
 }
 function restore(s, slot) {
-  if (!s || s.v !== 2 || s.np !== NP || s.nc !== NC) return false;
-  lastDemand.clear();
-  G = { turn: s.turn, player: s.player, mp: s.mp, over: s.over, won: s.won, spectate: s.spectate, slot: slot != null ? slot : (s.slot >= 0 ? s.slot : 0),
-    owner: Int16Array.from(s.owner), army: Int32Array.from(s.army), fleet: s.fleet ? Int16Array.from(s.fleet) : new Int16Array(NP), pendF: s.pendF ? Int16Array.from(s.pendF) : new Int16Array(NP), dev: Uint8Array.from(s.dev), devT: s.devT ? Uint8Array.from(s.devT) : new Uint8Array(NP), stab: Uint8Array.from(s.stab),
-    pop: Float32Array.from(s.pop), pend: Int32Array.from(s.pend), recd: Int32Array.from(s.recd), gold: Float64Array.from(s.gold), alive: Uint8Array.from(s.alive), cap: Int16Array.from(s.cap),
-    aggr: Float32Array.from(s.aggr), prov0: Int16Array.from(s.prov0), rel: Int8Array.from(s.rel), wars: new Map(s.wars), allies: new Set(s.allies), truces: new Map(s.truces), orders: s.orders || [], log: s.log || [], marches: s.marches || [], mid: s.mid || 1, dp: s.dp != null ? s.dp : 1, phase: s.phase || 0, lostCap: s.lostCap ? Uint8Array.from(s.lostCap) : new Uint8Array(NC) };
-  return true;
+  if (!isValidSave(s)) return false;
+  try {
+    lastDemand.clear();
+    G = { turn: s.turn, player: s.player, mp: s.mp, over: !!s.over, won: !!s.won, spectate: !!s.spectate, slot: slot != null ? slot : (s.slot >= 0 ? s.slot : 0), phase: s.phase === 1 ? 1 : 0,
+      owner: Int16Array.from(s.owner), army: Int32Array.from(s.army), fleet: Int16Array.from(s.fleet), pendF: Int16Array.from(s.pendF), dev: Uint8Array.from(s.dev), devT: Uint8Array.from(s.devT), stab: Uint8Array.from(s.stab),
+      pop: Float32Array.from(s.pop), pend: Int32Array.from(s.pend), recd: Int32Array.from(s.recd), gold: Float64Array.from(s.gold), alive: Uint8Array.from(s.alive), cap: Int16Array.from(s.cap),
+      aggr: Float32Array.from(s.aggr), prov0: Int16Array.from(s.prov0), rel: Int8Array.from(s.rel),
+      wars: new Map(s.wars.map(([k, w]) => [k, { s: w && w.s != null ? w.s : s.turn, last: w && w.last != null ? w.last : s.turn }])),
+      allies: new Set(s.allies), truces: new Map(s.truces),
+      orders: (s.orders || []).map(o => ({ ...o })),   // re-issued as issued: resolved once, on the next End turn
+      log: (s.log || []).map(l => ({ t: l.t, h: String(l.h), c: String(l.c || '') })), marches: (s.marches || []).map(m => ({ ...m, path: Array.isArray(m.path) ? m.path.slice() : [] })),
+      mid: s.mid || 1, dp: s.dp != null ? s.dp : 1, lostCap: s.lostCap ? Uint8Array.from(s.lostCap) : new Uint8Array(NC) };
+    // a loaded order whose starting province or target is no longer legal is dropped, its men never lost
+    G.orders = G.orders.filter(o => orderLegal(o));
+    G.marches = G.marches.filter(m => Number.isInteger(m.id) && m.at >= 0 && m.at < NP && m.dest >= 0 && m.dest < NP && G.owner[m.at] === m.c);
+    // a march is mid-step only if its step order survived the legality check; otherwise it waits for a fresh plan
+    for (const m of G.marches) m.sent = G.orders.some(o => o.m === m.id);
+    return true;
+  } catch (e) { G = null; return false; }
 }
 
 // ============================================================ map view
@@ -1486,13 +1626,24 @@ $('panel').addEventListener('click', e => {
   if (G.over) return;
   const a = b.dataset.a, i = UI.sel, pl = G.player, o = G.owner[i];
   if (G.phase === 1 && ['nvok', 'naval'].includes(a)) { toast('Enemy phase: ships and attacks wait. Press End turn.'); return; }
-  if (a === 'mvok') { const m = UI.move; if (!m) return; if (G.phase === 1 && G.owner[m.dest] !== pl) { toast('Enemy phase: your armies can move only inside your own land.'); return; } if (!spend(1)) return; if (instantOK(m.from, m.dest)) { if (instantMove(m.from, m.dest, clamp(m.n, 1, availAt(m.from)))) { toast(`${fmt(m.n)} soldiers moved up to the front at ${P[m.dest].name}.`); UI.sel = m.dest; } else { G.mp++; toast('No route through your own land.'); } } else startMarch(m.from, m.dest, clamp(m.n, 1, availAt(m.from)), m.path); UI.move = null; }
-  else if (a === 'nvok') { const m = UI.move; if (!m || !m.naval) return; if (!spend(1)) return; G.orders.push({ c: pl, from: m.from, to: m.to, n: clamp(m.n, 0, availAt(m.from)), ships: clamp(m.ships, 1, availShips(m.from)), naval: true }); UI.move = null; }
+  if (a === 'mvok') { const m = UI.move; if (!m) return; if (G.phase === 1 && G.owner[m.dest] !== pl) { toast('Enemy phase: your armies can move only inside your own land.'); return; } const av = availAt(m.from); if (av <= 0) { toast('No free soldiers left here: other orders have claimed them.'); return; } if (!spend(1)) return; const n = clamp(Math.round(m.n), 1, av); if (instantOK(m.from, m.dest)) { if (instantMove(m.from, m.dest, n)) { toast(`${fmt(n)} soldiers moved up to the front at ${P[m.dest].name}.`); UI.sel = m.dest; } else { G.mp++; toast('No route through your own land.'); } } else startMarch(m.from, m.dest, n, m.path); UI.move = null; }
+  else if (a === 'nvok') { const m = UI.move; if (!m || !m.naval) return; if (!spend(1)) return; const n = clamp(m.n, 0, availAt(m.from)), ships = clamp(m.ships, 1, availShips(m.from)); if (n <= 0 && ships <= 0) { G.mp++; toast('No soldiers or ships free to sail.'); return refresh(); } G.orders.push({ c: pl, from: m.from, to: m.to, n, ships, naval: true }); UI.move = null; }
   else if (a === 'naval') { UI.pickNaval = i; UI.pickFrom = -1; UI.move = null; cv.classList.add('aim'); toast('Click a highlighted coast to sail to. Esc cancels.'); }
   else if (a === 'shok') { const n = +$('sh').value, c = n * SHIP_COST; if (G.gold[pl] < c || !spend(1)) return; G.gold[pl] -= c; G.fleet[i] += n; toast(`${n} ${n > 1 ? 'ships are' : 'ship is'} ready now.`); }
   else if (a === 'mvno') UI.move = null;
-  else if (a === 'del') { const q = G.orders[+b.dataset.k]; if (!q) return; if (q.m) G.marches = G.marches.filter(x => x.id !== q.m); G.orders.splice(+b.dataset.k, 1); if (!q.free) G.mp = Math.min(maxMP(pl), G.mp + 1); }
-  else if (a === 'mdel') { const id = +b.dataset.k; G.marches = G.marches.filter(x => x.id !== id); G.orders = G.orders.filter(x => x.m !== id); }
+  else if (a === 'del') {
+    const q = G.orders[+b.dataset.k]; if (!q) return;
+    if (q.m) G.marches = G.marches.filter(x => x.id !== q.m);
+    G.orders.splice(+b.dataset.k, 1);
+    if (!q.free && q.c === pl) { refundAction(pl); toast('Order cancelled: your action and soldiers are free again.'); }
+  }
+  else if (a === 'mdel') {
+    const id = +b.dataset.k;
+    const step = G.orders.find(q => q.m === id);   // the step still pending this turn, if any
+    G.marches = G.marches.filter(x => x.id !== id); G.orders = G.orders.filter(x => x.m !== id);
+    if (step && !step.free && step.c === pl) { refundAction(pl); toast('March cancelled: your action and soldiers are free again.'); }
+    else toast('March cancelled.');
+  }
   else if (a === 'march') { UI.pickFrom = i; UI.move = null; cv.classList.add('aim'); toast('Click the destination province. Esc cancels.'); }
   else if (a === 'gather') { if (!spend(2)) return; const r = gatherAll(i); if (!r.cnt) { G.mp += 2; toast('No other free armies can reach this province.'); } else toast(`${r.cnt} ${r.cnt > 1 ? 'armies' : 'army'} (${fmt(r.men)} soldiers) set out for ${P[i].name}.`); }
   else if (a === 'rcok') { const n = +$('rc').value; if (n / 100 > G.gold[pl] + 1e-6) return; if (!spend(1)) return; G.gold[pl] -= n / 100; G.army[i] += n; G.recd[i] += n; G.pop[i] -= n / 1e6; toast(`${fmt(n)} recruits are ready now.`); }
@@ -1714,7 +1865,7 @@ function renderSlots() {
     const v = readSlot(s); if (!v) continue;
     const row = document.createElement('div'); row.className = 'row'; row.style.flexWrap = 'nowrap';
     const b = document.createElement('button'); b.className = 'btn big'; b.style.flex = '1'; b.textContent = `Continue Slot ${s + 1}: ${CN[v.player].name}, turn ${v.turn}`;
-    b.onclick = () => { if (restore(readSlot(s), s)) enterGame(); }; b.oncontextmenu = e => slotMenu(e, s);
+    b.onclick = () => { if (restore(readSlot(s), s)) enterGame(); else { toast('That save is damaged or from another version. It is left untouched.'); renderSlots(); } }; b.oncontextmenu = e => slotMenu(e, s);
     const x = document.createElement('button'); x.className = 'x'; x.textContent = '×'; x.title = `Delete Slot ${s + 1}`; x.setAttribute('aria-label', `Delete Slot ${s + 1}`);
     x.onclick = () => modal(`Delete Slot ${s + 1}?`, `<p>${esc(slotText(s))} will be deleted. This cannot be undone.</p>`, [['Cancel', '', () => {}], ['Delete', 'brass war', () => { clearSlot(s); renderSlots(); }]]);
     row.appendChild(b); row.appendChild(x); cs.appendChild(row);
@@ -1722,9 +1873,9 @@ function renderSlots() {
 }
 function toStart() {
   T = null; $('tut').style.display = 'none'; document.querySelectorAll('.tut-hl').forEach(e => e.classList.remove('tut-hl'));
-  setAuto(false); UI.picking = true; UI.sel = -1; UI.move = null; closeModal();
+  setAuto(false); UI.picking = true; UI.sel = -1; UI.move = null; closeModal(); G = null; pendingEvents = [];
   const empty = [...Array(SLOTS).keys()].find(s => !readSlot(s)); if (empty != null) UI.slot = empty;
-  renderSlots(); G = null; labelCache = null; setPick(UI.pick); refresh(); focusCountry(UI.pick, 0.16);
+  renderSlots(); labelCache = null; setPick(UI.pick); refresh(); focusCountry(UI.pick, 0.16);
 }
 function enterGame() { UI.picking = false; UI.mode = 'pol'; $('mode').value = 'pol'; mapDirty = true; labelCache = null; revealed = -2; refresh(); if (G.alive[G.player]) focusCountry(G.player, smallScreen() ? 0.6 : 0.34); setTimeout(() => { revealed = -2; revealSel(); }, 650); }
 $('counts').textContent = `${NC} nations, ${NP.toLocaleString('en-US')} provinces named after real cities.`;
@@ -1736,8 +1887,11 @@ $('go').onclick = () => { newGame(UI.pick); save(); enterGame(); };
 // ============================================================ boot
 function start(data) {
   resize(); requestAnimationFrame(loop);
-  if (data && data.save && restore(data.save)) { enterGame(); }
+  let resumed = false;
+  try { resumed = !!(data && data.save && restore(data.save)); } catch (e) { resumed = false; }
+  if (resumed) { enterGame(); }
   else {
+    if (data && data.save) { try { toast('That save is damaged or from another version. Starting at the menu.'); } catch (e) {} }
     toStart();
     if (!tutSeen() && ![...Array(SLOTS).keys()].some(readSlot)) modal('New to Borders & Crowns?', '<p>Would you like a short practice game that teaches the basics: recruiting, moving armies, diplomacy, war and peace? You lead China, and nothing in it is saved.</p><p class="hint">You can start it later from the main menu with the Tutorial button.</p>',
       [['No, thanks', '', () => tutSeen(true)], ['Yes, teach me', 'brass', tutStart]]);
@@ -1747,7 +1901,8 @@ function start(data) {
 if (window.claude && window.claude.hot) { try { window.claude.hot.snapshot(() => (G && !UI.picking ? { save: serialize() } : {})); } catch (e) {} }
 if (window.claude && window.claude.hot && window.claude.hot.ready) window.claude.hot.ready(start); else start((window.claude && window.claude.hot && window.claude.hot.data) || {});
 UI.pickFrom = -1;
-window.__game = { get G() { return G; }, get T() { return T; }, STEPS, tutGo, UI, P, CN, endTurn, clickProv, view, byId };
+window.__game = { get G() { return G; }, get T() { return T; }, STEPS, tutGo, UI, P, CN, endTurn, clickProv, view, byId,
+  declareWar, makePeace, joinWar, formAlliance, breakAlliance, applyDeal, reconcileArmies, updateMarches, planMarches, pathTo, availAt, availShips, serialize, restore, isValidSave, save, readSlot, slotKey, startMarch, resolveMoves, armyOf };
 
 </script>
 </body>

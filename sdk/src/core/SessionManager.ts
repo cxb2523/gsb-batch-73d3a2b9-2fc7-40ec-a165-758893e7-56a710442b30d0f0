@@ -48,6 +48,30 @@ export class SessionManager {
   }
 
   /**
+   * Alias for {@link startView}. Switching the attached player / video source
+   * opens a new view while keeping the same session id.
+   */
+  startNewView(): string {
+    return this.startView();
+  }
+
+  /**
+   * Snapshot of the current attribution identity.
+   *
+   * Used by the BatchManager to pin `session_id` / `view_id` on events at
+   * batch-ingestion time. Returns `null` when no session is active.
+   */
+  getAttribution(): { sessionId: string; viewId: string } | null {
+    if (!this.currentSession) {
+      return null;
+    }
+    return {
+      sessionId: this.currentSession.sessionId,
+      viewId: this.currentSession.viewId,
+    };
+  }
+
+  /**
    * End the current session
    */
   endSession(): void {
@@ -73,6 +97,20 @@ export class SessionManager {
     if (this.currentSession) {
       this.currentSession.playbackPosition = position;
     }
+  }
+
+  /**
+   * Alias for {@link updatePlaybackPosition}.
+   */
+  setPlaybackPosition(position: number): void {
+    this.updatePlaybackPosition(position);
+  }
+
+  /**
+   * Get the last known playback position (ms).
+   */
+  getPlaybackPosition(): number {
+    return this.currentSession?.playbackPosition ?? 0;
   }
 
   /**

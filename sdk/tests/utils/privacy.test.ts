@@ -8,6 +8,9 @@ describe('PrivacyModule', () => {
   let privacy: PrivacyModule;
 
   beforeEach(() => {
+    // Viewer IDs are persisted in localStorage; isolate each case so the
+    // "different viewer IDs" assertion is not defeated by the stored id.
+    localStorage.clear();
     privacy = new PrivacyModule('test-salt');
   });
 
@@ -67,7 +70,13 @@ describe('PrivacyModule', () => {
 
     it('should generate different viewer IDs', async () => {
       const id1 = await privacy.generateViewerId();
-      const id2 = await privacy.generateViewerId();
+
+      // A persisted viewer id is intentionally stable per browser; a fresh
+      // storage context must produce a different identity.
+      localStorage.clear();
+      const freshPrivacy = new PrivacyModule('test-salt');
+      const id2 = await freshPrivacy.generateViewerId();
+
       expect(id1).not.toBe(id2);
     });
   });

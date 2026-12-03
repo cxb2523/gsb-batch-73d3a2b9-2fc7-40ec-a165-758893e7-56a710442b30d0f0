@@ -44,7 +44,9 @@ export class EventCollector {
     this.logger = logger;
 
     // Generate viewer ID asynchronously
-    this.initializeViewerId();
+    this.initializeViewerId().catch((error) => {
+      this.logger.warn("Failed to initialize viewer ID:", error);
+    });
   }
 
   /**

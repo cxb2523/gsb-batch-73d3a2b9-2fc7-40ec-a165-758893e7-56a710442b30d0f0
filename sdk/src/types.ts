@@ -10,6 +10,13 @@ export type StreamType = "vod" | "live";
 export type PlayerPreload = "none" | "metadata" | "auto";
 export type ErrorFamily = "network" | "decoder" | "source" | "drm" | "business";
 
+export interface RetryConfigOptions {
+  maxRetries?: number;
+  backoffMultiplier?: number;
+  maxBackoff?: number; // ms
+  initialDelay?: number; // ms
+}
+
 export interface OpenQoEConfig {
   // Required
   orgId: string;
@@ -32,6 +39,9 @@ export interface OpenQoEConfig {
   batchSize?: number;
   batchInterval?: number; // ms
   maxQueueSize?: number;
+
+  // Optional - Delivery reliability
+  retryConfig?: RetryConfigOptions;
 
   // Optional - Debugging
   debug?: boolean;

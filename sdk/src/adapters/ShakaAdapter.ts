@@ -40,9 +40,6 @@ export class ShakaAdapter implements PlayerAdapter {
   private quartileFired: Set<number> = new Set();
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private seekFrom: number = 0;
-  private bufferStats = { mean: 0, m2: 0, count: 0 };
-  private bufferSampleRate = 0.05; // 5% baseline sampling
-  private bufferZThreshold = 2.0; // Report if data is > 2 standard deviations away
   private fragStats = { mean: 0, m2: 0, count: 0 };
   private fragSampleRate = 0.1; // 10% baseline (slightly higher than buffer for network visibility)
   private fragZThreshold = 3.0; // Higher threshold (3.0) for network because latency is naturally jittery

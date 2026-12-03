@@ -22,10 +22,11 @@ import { ShakaAdapter } from "./adapters/ShakaAdapter";
 
 // Internal config type with defaults applied
 type InternalConfig = Required<
-  Omit<OpenQoEConfig, "appName" | "appVersion">
+  Omit<OpenQoEConfig, "appName" | "appVersion" | "retryConfig">
 > & {
   appName?: string;
   appVersion?: string;
+  retryConfig: OpenQoEConfig["retryConfig"];
 };
 
 export class OpenQoE {
@@ -41,6 +42,12 @@ export class OpenQoE {
   private eventCollector: EventCollector;
   private currentAdapter: PlayerAdapter | null = null;
   private samplingRate: number;
+
+  /** Lifecycle guards so endSession/destroy close out exactly once. */
+  private endSessionCalled = false;
+  private endSessionCloseOut: Promise<void> | null = null;
+  private destroyed = false;
+  private destroyPromise: Promise<void> | null = null;
 
   constructor(config: OpenQoEConfig) {
     // Validate required config
@@ -62,6 +69,7 @@ export class OpenQoE {
       batchSize: config.batchSize || 10,
       batchInterval: config.batchInterval || 5000,
       maxQueueSize: config.maxQueueSize || 100,
+      retryConfig: config.retryConfig ?? {},
       debug: config.debug || false,
       logLevel: config.logLevel || "warn",
     };
@@ -88,7 +96,7 @@ export class OpenQoE {
       true,
       this.logger,
     );
-    this.retryManager = new RetryManager(this.logger);
+    this.retryManager = new RetryManager(this.logger, this.config.retryConfig);
     this.transport = new Transport(
       this.config.endpointUrl,
       this.retryManager,
@@ -96,13 +104,27 @@ export class OpenQoE {
       this.logger,
     );
 
-    // Initialize batch manager with flush callback
+    // Initialize batch manager with flush callback.
+    //
+    // Attribution is pinned at ingestion via the SessionManager provider, and
+    // a flush callback failure is routed into the durable offline queue so
+    // events are never silently dropped.
     this.batchManager = new BatchManager(
       this.config.batchSize,
       this.config.batchInterval,
       async (events) => await this.transport.send(events),
       (events) => this.transport.sendSync(events),
       this.logger,
+      {
+        attribution: this.sessionManager,
+        onFlushError: (events) => {
+          this.logger.warn(
+            `Batch flush failed; enqueueing ${events.length} events to offline queue`,
+          );
+          this.queueManager.enqueue(events);
+          void this.transport.processQueue();
+        },
+      },
     );
 
     // Initialize event collector
@@ -125,12 +147,20 @@ export class OpenQoE {
 
   /**
    * Attach player
+   *
+   * Switching from a previously attached player detaches the old adapter and
+   * opens a new view (new view_id, same session_id). Events already batched
+   * under the previous view keep their pinned identifiers.
    */
   attachPlayer(
     playerType: PlayerType,
     playerInstance: any,
     metadata?: VideoMetadata,
   ): void {
+    if (this.destroyed) {
+      throw new Error("OpenQoE: cannot attach a player after destroy()");
+    }
+
     this.logger.info(`Attaching ${playerType} player`);
 
     // Apply sampling
@@ -144,6 +174,14 @@ export class OpenQoE {
     // Detach existing adapter
     if (this.currentAdapter) {
       this.currentAdapter.detach();
+      this.currentAdapter = null;
+    }
+
+    // A new player / playback surface is a new view within the current
+    // session. Existing batch events were pinned at ingestion and are
+    // unaffected by this rotation.
+    if (this.sessionManager.getSessionId()) {
+      this.sessionManager.startView();
     }
 
     // Set video metadata
@@ -198,12 +236,17 @@ export class OpenQoE {
   }
 
   /**
-   * Track custom event manually
+   * Track custom event manually. The session/view identifiers are pinned by
+   * the BatchManager when the event enters the batch.
    */
   async trackEvent(
     eventType: string,
     data?: Record<string, any>,
   ): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
     if (!this.shouldSample()) {
       return;
     }
@@ -213,21 +256,79 @@ export class OpenQoE {
   }
 
   /**
-   * Start new session
+   * Start new session.
+   *
+   * The previous session's batched events already carry their pinned
+   * session_id/view_id and will be reported under the old attribution when
+   * the batch is flushed (manually, by size/interval, or at endSession).
    */
   startSession(): string {
+    if (this.destroyed) {
+      throw new Error("OpenQoE: cannot start a session after destroy()");
+    }
+
     const sessionId = this.sessionManager.startSession();
+    this.endSessionCalled = false;
+    this.endSessionCloseOut = null;
     this.logger.info("New session started:", sessionId);
     return sessionId;
   }
 
   /**
-   * End current session
+   * End current session.
+   *
+   * Performs exactly one close-out of pending batch events through the
+   * queue-backed transport and then clears the session identity. Repeated
+   * calls await the same close-out and never produce duplicate batches.
    */
-  endSession(): void {
+  async endSession(): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (this.endSessionCalled) {
+      if (this.endSessionCloseOut) {
+        await this.endSessionCloseOut;
+      }
+      return;
+    }
+
+    this.endSessionCalled = true;
+    this.logger.info("Ending session");
+
+    // Stop the active adapter so no late events race the close-out.
+    if (this.currentAdapter) {
+      this.currentAdapter.detach();
+      this.currentAdapter = null;
+    }
+
+    // Single close-out: drains the in-memory batch into the transport/queue
+    // (events keep the ids pinned at ingestion). BatchManager.flush awaits
+    // the Transport.send pump, so delivery/retention is settled here.
+    this.endSessionCloseOut = this.batchManager.flush();
+    await this.endSessionCloseOut;
+
+    // Seal the session identity after the batch has been handed off.
     this.sessionManager.endSession();
-    this.batchManager.flush();
     this.logger.info("Session ended");
+  }
+
+  /**
+   * Flush the current in-memory batch and pump the offline queue.
+   *
+   * Useful for tests and for integrations that want an explicit boundary
+   * after recording events.
+   */
+  async flush(): Promise<void> {
+    await this.batchManager.flush();
+    await this.transport.processQueue();
+  }
+
+  /**
+   * Pump the persisted/offline queue without touching the in-memory batch.
+   */
+  async flushQueue(): Promise<void> {
+    await this.transport.processQueue();
   }
 
   /**
@@ -245,6 +346,13 @@ export class OpenQoE {
   }
 
   /**
+   * Access the offline queue (observability / tests).
+   */
+  getQueueManager(): QueueManager {
+    return this.queueManager;
+  }
+
+  /**
    * Get current config
    */
   getConfig(): Readonly<InternalConfig> {
@@ -252,22 +360,51 @@ export class OpenQoE {
   }
 
   /**
-   * Destroy SDK instance
+   * Destroy SDK instance.
+   *
+   * Terminal, idempotent close-out: detaches the adapter, drains pending
+   * events once through the queue-backed pipeline (waiting for delivery),
+   * tears down transport listeners and ends the session. Repeated calls
+   * share the same destruction promise and never send duplicates.
    */
-  destroy(): void {
+  destroy(): Promise<void> {
+    if (this.destroyPromise) {
+      return this.destroyPromise;
+    }
+    this.destroyed = true;
     this.logger.info("Destroying OpenQoE SDK instance");
 
+    this.destroyPromise = this.performDestroy();
+    return this.destroyPromise;
+  }
+
+  private async performDestroy(): Promise<void> {
     // Detach adapter
     if (this.currentAdapter) {
       this.currentAdapter.detach();
       this.currentAdapter = null;
     }
 
-    // Flush and clear batch
-    this.batchManager.destroy();
+    // If endSession already ran its close-out, await that same drain;
+    // otherwise perform the terminal BatchManager close-out. Both paths
+    // await the queue-backed delivery pump inside BatchManager. Then close
+    // the BatchManager itself to remove its beforeunload listener and mark
+    // it terminated (close is idempotent and never re-delivers an empty
+    // batch).
+    if (this.endSessionCalled && this.endSessionCloseOut) {
+      await this.endSessionCloseOut;
+      await this.batchManager.close();
+    } else {
+      await this.batchManager.close();
+    }
+
+    // Tear down transport listeners / retry timers.
+    this.transport.destroy();
 
     // End session
     this.sessionManager.endSession();
+
+    this.logger.info("OpenQoE SDK instance destroyed");
   }
 
   /**

@@ -5,9 +5,26 @@
 // Main SDK class
 export { OpenQoE } from './OpenQoE';
 
+// Core pipeline modules (exported for advanced wiring and testing)
+export { BatchManager } from './core/BatchManager';
+export type {
+  BatchManagerOptions,
+  AsyncFlushCallback,
+  SyncFlushCallback,
+  EventAttributionProvider,
+} from './core/BatchManager';
+export { QueueManager } from './core/QueueManager';
+export type { QueuedBatch } from './core/QueueManager';
+export { Transport } from './core/Transport';
+export { SessionManager } from './core/SessionManager';
+export { EventCollector } from './core/EventCollector';
+export { RetryManager } from './core/RetryManager';
+export type { RetryConfig } from './core/RetryManager';
+
 // Types
 export type {
   OpenQoEConfig,
+  RetryConfigOptions,
   VideoMetadata,
   PlayerType,
   BaseEvent,

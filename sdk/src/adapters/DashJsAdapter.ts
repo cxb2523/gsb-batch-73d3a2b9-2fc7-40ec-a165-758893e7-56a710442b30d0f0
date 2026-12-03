@@ -132,6 +132,9 @@ export class DashJsAdapter implements PlayerAdapter {
 
     // 2. Try module (bundler / Node)
     try {
+      // dashjs is an optional peer dependency; types are only present when
+      // the consumer installs it. The runtime import is guarded below.
+      // @ts-ignore - optional peer module may not be installed
       const mod = await import("dashjs");
       return mod.default ?? mod;
     } catch {

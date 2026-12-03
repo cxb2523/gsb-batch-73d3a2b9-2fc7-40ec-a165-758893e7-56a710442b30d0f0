@@ -19,7 +19,6 @@ export class HTML5Adapter implements PlayerAdapter {
   private eventCollector: EventCollector;
   private batchManager: BatchManager;
   private logger: Logger;
-  private metadata: VideoMetadata = {};
   private readonly eventListeners: Map<
     string,
     EventListenerOrEventListenerObject
@@ -57,7 +56,6 @@ export class HTML5Adapter implements PlayerAdapter {
     }
 
     this.video = player;
-    this.metadata = metadata;
 
     // Set player info
     this.eventCollector.setPlayerInfo({
@@ -71,7 +69,10 @@ export class HTML5Adapter implements PlayerAdapter {
     this.attachEventListeners();
     // Handle visibility change
     document.addEventListener("visibilitychange", this.onVisibilityChange);
-    this.logger.info("HTML5Adapter attached");
+    this.logger.info("HTML5Adapter attached", {
+      videoId: metadata?.videoId,
+      videoTitle: metadata?.videoTitle,
+    });
   }
 
   /**

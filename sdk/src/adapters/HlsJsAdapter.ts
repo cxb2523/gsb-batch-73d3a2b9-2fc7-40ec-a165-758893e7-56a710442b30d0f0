@@ -138,6 +138,9 @@ export class HlsJsAdapter implements PlayerAdapter {
 
     // 2. Bundler / Node
     try {
+      // hls.js is an optional peer dependency; types are only present when
+      // the consumer installs it. The runtime import is guarded below.
+      // @ts-ignore - optional peer module may not be installed
       const mod = await import("hls.js");
       return mod.default ?? mod;
     } catch {

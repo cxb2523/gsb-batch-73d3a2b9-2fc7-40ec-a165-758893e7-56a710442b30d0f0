@@ -84,12 +84,20 @@ describe('SessionManager', () => {
   describe('updateHeartbeat', () => {
     it('should update last heartbeat time', () => {
       sessionManager.startSession();
-      const before = Date.now();
-      sessionManager.updateHeartbeat();
-      const after = Date.now();
+      const before = sessionManager.getSessionData()!.lastHeartbeat;
 
-      // This is a simple test - in production you'd check the actual timestamp
-      expect(true).toBe(true);
+      // Ensure the clock advances so the updated timestamp is observable.
+      jest.useFakeTimers();
+      jest.advanceTimersByTime(250);
+      sessionManager.updateHeartbeat();
+      jest.useRealTimers();
+
+      const after = sessionManager.getSessionData()!.lastHeartbeat;
+      expect(after).toBeGreaterThanOrEqual(before + 250);
+    });
+
+    it('should ignore heartbeat updates without an active session', () => {
+      expect(() => sessionManager.updateHeartbeat()).not.toThrow();
     });
   });
 

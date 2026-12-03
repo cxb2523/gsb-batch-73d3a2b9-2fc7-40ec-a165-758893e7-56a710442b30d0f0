@@ -117,21 +117,24 @@ describe('BatchManager', () => {
   });
 
   describe('interval flushing', () => {
-    it('should flush after interval', (done) => {
+    it('should flush after interval', async () => {
       jest.useFakeTimers();
 
       batchManager.addEvent(createMockEvent('test'));
 
       expect(flushCallback).not.toHaveBeenCalled();
 
-      jest.advanceTimersByTime(1000);
+      // Advance the timer and flush any pending promise microtasks.
+      await jest.advanceTimersByTimeAsync(1000);
 
-      // Wait for async flush
-      setTimeout(() => {
-        expect(flushCallback).toHaveBeenCalledTimes(1);
-        jest.useRealTimers();
-        done();
-      }, 100);
+      expect(flushCallback).toHaveBeenCalledTimes(1);
+      expect(flushCallback).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({ event_type: 'test' })
+        ])
+      );
+
+      jest.useRealTimers();
     });
   });
 

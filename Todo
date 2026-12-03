@@ -1,0 +1,8 @@
+To Add backend:
+- Add magic header to save file
+- Finish TODOs
+
+To Add UI: 
+- Scrollbars, both vertical and horizontal
+- Ability to move all notes in a note group in the sequencer view.
+- Update TrackTimelineEvent width on drag, not only on mouse release

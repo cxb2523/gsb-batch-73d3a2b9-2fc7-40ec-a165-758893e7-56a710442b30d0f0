@@ -1,0 +1,38 @@
+{
+  "name": "drum-machine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Drum machine",
+  "author": "Amila Welihinda <amilajack@gmail.com>",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "lint": "eslint . --ignore-path .gitignore --ext .vue",
+    "preview": "vite preview",
+    "test": "npm run build && npm run lint"
+  },
+  "dependencies": {
+    "color": "^4.2.3",
+    "lodash": "^4.17.21",
+    "vue": "^3.2.39"
+  },
+  "devDependencies": {
+    "@palette.dev/browser": "^1.5.12",
+    "@palette.dev/plugin-vite": "^1.0.1",
+    "@parcel/transformer-vue": "^2.7.0",
+    "@vitejs/plugin-vue": "^3.1.0",
+    "eslint": "^8.23.1",
+    "parcel": "^2.7.0",
+    "vite": "^3.1.1"
+  },
+  "engines": {
+    "node": ">= 16",
+    "npm": ">= 6"
+  },
+  "renovate": {
+    "extends": [
+      "bliss"
+    ]
+  }
+}

@@ -58,7 +58,7 @@ import accessorFn from 'accessor-fn';
 import { min as d3Min, max as d3Max } from 'd3-array';
 
 import ThreeDigest from './utils/three-digest';
-import { emptyObject } from './utils/three-gc';
+import { createResourceTracker } from './utils/three-gc';
 import { autoColorObjects, colorStr2Hex, colorAlpha } from './utils/color-utils';
 import getDagDepths from './utils/dagDepths';
 
@@ -322,7 +322,7 @@ export default Kapsule({
                 geometry[applyMatrix4Fn](new three.Matrix4().makeTranslation(0, 1 / 2, 0));
                 geometry[applyMatrix4Fn](new three.Matrix4().makeRotationX(Math.PI / 2));
 
-                line.geometry.dispose();
+                state.resourceTracker.replace(line.geometry, geometry, line);
                 line.geometry = geometry;
               }
 
@@ -351,7 +351,9 @@ export default Kapsule({
 
               const geometry = new three.TubeGeometry(curve, curveResolution, r, state.linkResolution, false);
 
-              line.geometry.dispose();
+              // Curved tubes are rebuilt every tick; release the previous
+              // geometry through the tracker (usually this link is its sole owner)
+              state.resourceTracker.replace(line.geometry, geometry, line);
               line.geometry = geometry;
             }
           }
@@ -518,9 +520,18 @@ export default Kapsule({
                 photon.__progressRatio = photon.__progressRatio % 1;
                 (photon.__progressRatio < 0) && photon.__progressRatio++;
               } else {
-                // remove particle
-                photon.parent.remove(photon);
-                emptyObject(photon);
+                // remove particle, releasing its resources through the tracker
+                // so shared geometries/materials survive if still in use
+                const hopGroup = photon.parent;
+                hopGroup.remove(photon);
+                state.resourceTracker.releaseObject(photon);
+
+                // drop the single-hop group itself once emptied, so no empty
+                // particle group lingers in the scene
+                if (!hopGroup.children.length && hopGroup.parent) {
+                  hopGroup.parent.remove(hopGroup);
+                  delete link.__singleHopPhotonsObj;
+                }
                 return;
               }
             }
@@ -538,7 +549,11 @@ export default Kapsule({
       }
     },
     emitParticle: function(state, link) {
-      if (link && state.graphData.links.includes(link)) {
+      if (
+        link
+        && state.graphData.links.includes(link)
+        && accessorFn(state.linkVisibility)(link) // don't spawn particles for hidden links
+      ) {
         if (!link.__singleHopPhotonsObj) {
           const obj = new three.Group();
           obj.__linkThreeObjType = 'singleHopPhotons';
@@ -572,6 +587,12 @@ export default Kapsule({
 
           particleObj = new three.Mesh(particleGeometry, particleMaterial);
         }
+
+        // Track the emitted particle's resources. On expiry/removal the
+        // tracker releases them; shared custom resources are only disposed
+        // when no visible object references them anymore.
+        state.resourceTracker.track(particleObj.geometry, particleObj);
+        state.resourceTracker.track(particleObj.material, particleObj);
 
         // add a single hop particle
         link.__singleHopPhotonsObj.add(particleObj);
@@ -625,10 +646,18 @@ export default Kapsule({
     // Main three object to manipulate
     state.graphScene = threeObj;
 
-    state.nodeDataMapper = new ThreeDigest(threeObj, { objBindAttr: '__threeObj' });
-    state.linkDataMapper = new ThreeDigest(threeObj, { objBindAttr: '__lineObj' });
-    state.arrowDataMapper = new ThreeDigest(threeObj, { objBindAttr: '__arrowObj' });
-    state.particlesDataMapper = new ThreeDigest(threeObj, { objBindAttr: '__photonsObj' });
+    // Tracks geometry/material ownership across all live scene objects so that
+    // shared resources are only disposed when their last owner is removed.
+    state.resourceTracker = createResourceTracker();
+
+    // Leaving objects release their tracked bindings instead of blindly
+    // disposing geometry/materials that surviving objects may still reference.
+    const digestOpts = { deallocateFn: obj => state.resourceTracker.releaseObject(obj) };
+
+    state.nodeDataMapper = new ThreeDigest(threeObj, { ...digestOpts, objBindAttr: '__threeObj' });
+    state.linkDataMapper = new ThreeDigest(threeObj, { ...digestOpts, objBindAttr: '__lineObj' });
+    state.arrowDataMapper = new ThreeDigest(threeObj, { ...digestOpts, objBindAttr: '__arrowObj' });
+    state.particlesDataMapper = new ThreeDigest(threeObj, { ...digestOpts, objBindAttr: '__photonsObj' });
   },
 
   update(state, changedProps) {
@@ -645,6 +674,13 @@ export default Kapsule({
       // Auto add color to uncolored links
       autoColorObjects(state.graphData.links, accessorFn(state.linkAutoColorBy), state.linkColor);
     }
+
+    // Defer every resource release until the whole object graph for this
+    // update has been (re)built. DataBindMapper creates new objects before it
+    // removes stale ones; flushing at the end ensures resources shared between
+    // the old and new visible sets are not disposed at a transient zero-owner
+    // moment.
+    state.resourceTracker.beginSync();
 
     // Digest nodes WebGL objects
     if (state._flushObjects || hasAnyPropChanged([
@@ -674,6 +710,7 @@ export default Kapsule({
       ])) state.nodeDataMapper.clear();
 
       state.nodeDataMapper
+        .id(node => node[state.nodeId])
         .onCreateObj(node => {
           let customObj = customObjectAccessor(node);
           const extendObj = customObjectExtendAccessor(node);
@@ -682,6 +719,11 @@ export default Kapsule({
             // clone object if it's a shared object among all nodes
             customObj = customObj.clone();
           }
+
+          // Capture any existing parent before the object gets re-parented by
+          // being added to the scene, so shared custom resource ownership can
+          // be transferred away from the previous consumer.
+          const prevParent = customObj && customObj.parent;
 
           let obj;
 
@@ -697,6 +739,22 @@ export default Kapsule({
           }
 
           obj.__graphObjType = 'node'; // Add object type
+
+          if (prevParent && prevParent !== obj) {
+            // Shared custom object re-parented to this node: hand over its
+            // geometry/material ownership from the previous node object.
+            state.resourceTracker.reparentObject(obj, obj, prevParent);
+          }
+
+          // Track every geometry/material the new subtree references so that
+          // shared (possibly user-provided) resources are not disposed while
+          // another visible node still uses them.
+          state.resourceTracker.track(obj.geometry, obj);
+          state.resourceTracker.track(obj.material, obj);
+          (obj.children || []).forEach(child => {
+            state.resourceTracker.track(child.geometry, child);
+            state.resourceTracker.track(child.material, child);
+          });
 
           return obj;
         })
@@ -714,8 +772,10 @@ export default Kapsule({
                 sphereGeometries[val] = new three.SphereGeometry(radius, numSegments, numSegments);
               }
 
-              obj.geometry.dispose();
-              obj.geometry = sphereGeometries[val];
+              const nextGeometry = sphereGeometries[val];
+              // Dispose the previous geometry only if no other object still owns it
+              state.resourceTracker.replace(obj.geometry, nextGeometry, obj);
+              obj.geometry = nextGeometry;
             }
 
             const color = colorAccessor(node);
@@ -734,8 +794,10 @@ export default Kapsule({
                 });
               }
 
-              obj.material.dispose();
-              obj.material = sphereMaterials[color];
+              const nextMaterial = sphereMaterials[color];
+              // Dispose the previous material only if no other object still owns it
+              state.resourceTracker.replace(obj.material, nextMaterial, obj);
+              obj.material = nextMaterial;
             }
           }
         })
@@ -784,13 +846,20 @@ export default Kapsule({
       ])) state.linkDataMapper.clear();
 
       state.linkDataMapper
-        .onRemoveObj(obj => {
-          // remove trailing single photons
-          const singlePhotonsObj = obj.__data && obj.__data.__singleHopPhotonsObj;
+        .onRemoveObj((obj, removedLink) => {
+          // remove trailing single-hop photons emitted through emitParticle()
+          const link = removedLink || obj.__data;
+          const singlePhotonsObj = link && link.__singleHopPhotonsObj;
           if (singlePhotonsObj) {
-            singlePhotonsObj.parent.remove(singlePhotonsObj);
-            emptyObject(singlePhotonsObj);
-            delete obj.__data.__singleHopPhotonsObj;
+            singlePhotonsObj.parent && singlePhotonsObj.parent.remove(singlePhotonsObj);
+            // Each child is a tracked emitted particle: release via tracker so
+            // shared resources stay alive if referenced elsewhere.
+            while (singlePhotonsObj.children.length) {
+              const childObj = singlePhotonsObj.children[0];
+              singlePhotonsObj.remove(childObj);
+              state.resourceTracker.releaseObject(childObj);
+            }
+            delete link.__singleHopPhotonsObj;
           }
         })
         .onCreateObj(link => {
@@ -801,6 +870,10 @@ export default Kapsule({
             // clone object if it's a shared object among all links
             customObj = customObj.clone();
           }
+
+          // Capture existing parent before re-parenting, so shared custom
+          // resource ownership can move away from the previous consumer.
+          const prevParent = customObj && customObj.parent;
 
           let defaultObj;
           if (!customObj || extendObj) {
@@ -839,6 +912,21 @@ export default Kapsule({
 
           obj.__graphObjType = 'link'; // Add object type
 
+          if (!extendObj && prevParent && prevParent !== obj) {
+            // Shared custom link object re-parented to this link: transfer its
+            // geometry/material ownership from the previous link object.
+            state.resourceTracker.reparentObject(obj, obj, prevParent);
+          }
+
+          // Track all resources referenced by the new link subtree so shared
+          // geometries/materials survive the removal of individual links.
+          const trackSubTree = subObj => {
+            state.resourceTracker.track(subObj.geometry, subObj);
+            state.resourceTracker.track(subObj.material, subObj);
+            (subObj.children || []).forEach(trackSubTree);
+          };
+          trackSubTree(obj);
+
           return obj;
         })
         .onUpdateObj((updObj, link) => {
@@ -865,14 +953,24 @@ export default Kapsule({
                   cylinderGeometries[linkWidth] = geometry;
                 }
 
-                obj.geometry.dispose();
-                obj.geometry = cylinderGeometries[linkWidth];
+                const nextGeometry = cylinderGeometries[linkWidth];
+                state.resourceTracker.replace(obj.geometry, nextGeometry, obj);
+                obj.geometry = nextGeometry;
               }
             }
 
             const customMaterial = customMaterialAccessor(link);
             if (customMaterial) {
-              obj.material = customMaterial;
+              if (obj.material !== customMaterial) {
+                // Shared custom materials are reference counted: only disposed
+                // when no visible link references them anymore.
+                state.resourceTracker.replace(obj.material, customMaterial, obj);
+                obj.material = customMaterial;
+              } else {
+                // Ensure an already-assigned custom material (e.g. attached by
+                // a custom link object) is registered as owned by this link.
+                state.resourceTracker.track(customMaterial, obj);
+              }
             } else {
               const color = colorAccessor(link);
               const materialColor = new three.Color(colorStr2Hex(color || '#f0f0f0'));
@@ -893,8 +991,9 @@ export default Kapsule({
                   });
                 }
 
-                obj.material.dispose();
-                obj.material = lineMaterials[color];
+                const nextMaterial = lineMaterials[color];
+                state.resourceTracker.replace(obj.material, nextMaterial, obj);
+                obj.material = nextMaterial;
               }
             }
           }
@@ -911,6 +1010,9 @@ export default Kapsule({
             const obj = new three.Mesh(undefined, new three.MeshLambertMaterial({ transparent: true }));
             obj.__linkThreeObjType = 'arrow'; // Add object type
 
+            // Track the initial material; the geometry is attached on first update
+            state.resourceTracker.track(obj.material, obj);
+
             return obj;
           })
           .onUpdateObj((obj, link) => {
@@ -926,7 +1028,8 @@ export default Kapsule({
               coneGeometry.translate(0, arrowLength / 2, 0);
               coneGeometry.rotateX(Math.PI / 2);
 
-              obj.geometry.dispose();
+              // Each arrow owns a private cone geometry
+              state.resourceTracker.replace(obj.geometry, coneGeometry, obj);
               obj.geometry = coneGeometry;
             }
 
@@ -952,7 +1055,13 @@ export default Kapsule({
             const obj = new three.Group();
             obj.__linkThreeObjType = 'photons'; // Add object type
 
-            obj.__photonDataMapper = new ThreeDigest(obj);
+            // Inner digest: photon meshes leaving a group release their
+            // bindings through the same shared resource tracker, so shared
+            // sphere geometries/materials stay alive for other photons.
+            obj.__photonDataMapper = new ThreeDigest(obj, {
+              objBindAttr: '__threeObj',
+              deallocateFn: childObj => state.resourceTracker.releaseObject(childObj)
+            });
 
             return obj;
           })
@@ -1001,25 +1110,41 @@ export default Kapsule({
             }
 
             if (curPhoton) {
-              // Dispose of previous particles
-              curPhoton.geometry !== particleGeometry && curPhoton.geometry.dispose();
-              curPhoton.material !== particleMaterial && curPhoton.material.dispose();
+              // Release previous resources through the tracker: disposed only
+              // when no other photon/object still references the same ones
+              state.resourceTracker.replace(curPhoton.geometry, particleGeometry, curPhoton);
+              state.resourceTracker.replace(curPhoton.material, particleMaterial, curPhoton);
             }
 
             // digest cycle for each photon
             const numPhotons = Math.round(Math.abs(particlesAccessor(link)));
             obj.__photonDataMapper
               .id(d => d.idx)
-              .onCreateObj(() => new three.Mesh(particleGeometry, particleMaterial))
-              .onUpdateObj(obj => {
-                obj.geometry = particleGeometry;
-                obj.material = particleMaterial;
+              .onCreateObj(() => {
+                const photon = new three.Mesh(particleGeometry, particleMaterial);
+                state.resourceTracker.track(particleGeometry, photon);
+                state.resourceTracker.track(particleMaterial, photon);
+                return photon;
+              })
+              .onUpdateObj(photon => {
+                if (photon.geometry !== particleGeometry) {
+                  state.resourceTracker.replace(photon.geometry, particleGeometry, photon);
+                  photon.geometry = particleGeometry;
+                }
+                if (photon.material !== particleMaterial) {
+                  state.resourceTracker.replace(photon.material, particleMaterial, photon);
+                  photon.material = particleMaterial;
+                }
               })
               .digest([...new Array(numPhotons)].map((_, idx) => ({ idx })));
           })
           .digest(visibleLinks.filter(particlesAccessor));
       }
     }
+
+    // Apply all deferred resource releases now that the final visible object
+    // graph has been built; only resources without a remaining owner are freed.
+    state.resourceTracker.flushSync();
 
     state._flushObjects = false; // reset objects refresh flag
 

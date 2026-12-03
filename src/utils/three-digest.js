@@ -5,13 +5,15 @@ import { deallocate } from './three-gc';
 class ThreeDigest extends DataBindMapper {
   constructor(scene, {
     dataBindAttr = '__data',
-    objBindAttr = '__threeObj'
+    objBindAttr = '__threeObj',
+    deallocateFn = deallocate
   } = {}) {
     super();
 
     this.scene = scene;
     this.#dataBindAttr = dataBindAttr;
     this.#objBindAttr = objBindAttr;
+    this.#deallocateFn = deallocateFn;
 
     this.onRemoveObj(() => {});
   }
@@ -34,9 +36,11 @@ class ThreeDigest extends DataBindMapper {
       fn(obj, dId);
 
       this.scene.remove(obj);
-      deallocate(obj);
+      // Release (or dispose, with the default strategy) the GPU resources of
+      // the leaving object. Shared resources are handled by the injected fn.
+      this.#deallocateFn(obj);
 
-      delete d[this.#objBindAttr];
+      if (d) { delete d[this.#objBindAttr]; }
     });
     return this;
   }
@@ -44,6 +48,7 @@ class ThreeDigest extends DataBindMapper {
   scene;
   #dataBindAttr;
   #objBindAttr;
+  #deallocateFn;
 }
 
 export default ThreeDigest;

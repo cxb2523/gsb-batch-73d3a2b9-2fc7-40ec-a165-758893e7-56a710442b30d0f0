@@ -52,6 +52,16 @@ const PROGRESS_SAVE_DEBOUNCE = 1000;
 /** 距结尾小于该秒数视为看完，清除断点 */
 const PROGRESS_END_GUARD = 10;
 
+/**
+ * 一次"等 loadedmetadata 后恢复进度"的请求身份。
+ * `seq` 是单调递增的请求代际：每次 load / reload / 画质切换 / setId / restore
+ * 等待都会开启新代际，旧请求回调执行时比对 seq，过期即放弃。
+ */
+interface RestoreRequest {
+  seq: number;
+  signal: AbortSignal;
+}
+
 export class SweetPlayer {
   static readonly version = VERSION;
 
@@ -81,8 +91,20 @@ export class SweetPlayer {
   private engineManagedAudio = false;
   private webFullscreen = false;
   private onEscapeKey: ((e: KeyboardEvent) => void) | null = null;
-  /** reload/load 后等待 loadedmetadata 恢复进度的 AbortController，连点切换或 destroy 时 abort */
+  /**
+   * 进度恢复请求的身份代际，每次新请求 / load / setId 都递增。
+   * 旧请求的 metadata 回调执行前比对 seq，过期即放弃——
+   * 不再只靠 src 字符串判断是否过期（同一地址重复加载时地址相同，旧请求会误生效）。
+   */
+  private restoreSeq = 0;
+  /** 当前代际的 AbortController；abort 后经 signal 注册的 loadedmetadata 监听立即移除 */
   private restoreAbort: AbortController | null = null;
+  /**
+   * 最近一次从 timeupdate / seeked 观测到的播放位置（秒）。
+   * 换源会把 video.currentTime 重置为 0（新源 metadata 到达前），
+   * 连续快速切换画质时用它兜底，保证最后一次切换带走真实观看位置。
+   */
+  private lastPlaybackPosition = 0;
   /** 偏好 / 进度的节流写入队列；未传对应回调时为 null（走 localStorage 或完全不存） */
   private prefsQueue: ReturnType<typeof createSaveQueue<PlayerPrefs>> | null = null;
   private progressQueue: ReturnType<typeof createSaveQueue<number | null>> | null = null;
@@ -509,11 +531,21 @@ export class SweetPlayer {
       if (this.video.duration && time >= this.video.duration - PROGRESS_END_GUARD) return;
       this.video.currentTime = time;
     };
-    if (this.video.readyState >= 1) seek();
-    else this.video.addEventListener('loadedmetadata', seek, { once: true });
+    if (this.video.readyState >= 1) {
+      seek();
+      return;
+    }
+    // 媒体未就绪：登记为带请求身份的恢复动作。之后任何 load / 画质切换 / setId /
+    // destroy 都会作废旧请求（abort 监听 + 递增 seq），迟到的 metadata 不会在新源上延迟 seek。
+    const req = this.beginRestoreRequest();
+    this.armMetadataRestore(req, seek);
   }
 
   load(src: string): void {
+    // 新的源加载使此前所有"等 metadata 恢复进度"的请求失效（画质切换 / 错误重试的
+    // 位置恢复、restore() 的延迟 seek）。旧请求不得再写 currentTime，也不得在新源上续播。
+    // 断点记忆（bindProgressMemory）按 id 持有独立身份：同一 id 重载时它仍负责恢复。
+    this.invalidateRestoreRequests();
     this.state.hideEnded();
     this.state.hideError();
     // 换源后旧引擎的画质/音轨菜单不再适用，清空避免残留
@@ -544,6 +576,10 @@ export class SweetPlayer {
     this.progressQueue = null;
     this.progressId = id;
     this.options.id = id ?? undefined;
+    // 换 ID 同时作废画质切换 / 错误重试 / restore() 挂起的恢复请求：
+    // 旧请求不得在新 ID 的源上 seek 或续播——即使新旧源地址恰好相同，
+    // 地址校验无法区分，请求身份（seq）可以。
+    this.invalidateRestoreRequests();
     if (id) this.bindProgressMemory(id);
   }
 
@@ -616,8 +652,9 @@ export class SweetPlayer {
     this.contextMenu?.destroy();
     this.controls.destroy();
     this.tapFlash.destroy();
-    // 清理可能悬挂的 restore listener（load 失败 / metadata 未到时）
-    this.restoreAbort?.abort();
+    // 作废所有带请求身份的恢复（reloadAndRestore / restore）：abort 会移除经 signal
+    // 注册的 loadedmetadata 监听，seq 也使迟到回调直接放弃，杜绝 destroy 后的残留监听与延迟 seek
+    this.invalidateRestoreRequests();
     this.progressCleanup?.();
     this.disposers.forEach((d) => d());
     if (this.hideTimer) clearTimeout(this.hideTimer);
@@ -650,8 +687,10 @@ export class SweetPlayer {
       this.media.setLevel(quality.value);
     } else if (quality.src) {
       // load 是异步挂引擎的，需等 loadedmetadata 后再恢复进度。
-      // 用 reloadAndRestore 统一处理 once + currentSrc 校验 + destroy 清理。
-      this.reloadAndRestore(this.video.currentTime, this.video.paused, quality.src);
+      // 用带请求身份的 reloadAndRestore 统一处理：旧切换被新切换 / load / setId /
+      // destroy 作废，同一地址重复切换也只有最后一次生效。
+      // 位置用 getResumableTime 兜底：连续快速切换时上一次换源可能已把 currentTime 清零。
+      this.reloadAndRestore(this.getResumableTime(), this.video.paused, quality.src);
     }
     this.options.onQualityChange?.(quality);
     this.emitter.emit('qualitychange', quality);
@@ -702,6 +741,10 @@ export class SweetPlayer {
 
     // 业务方自管进度时只负责写，读由业务方拿到数据后调 restore()
     const restore = () => {
+      // 请求身份兜底：闭包绑定的是本次 bindProgressMemory 的 id。
+      // setId 后 progressId 已切换、旧监听也会被 progressCleanup 移除；
+      // 即便监听因事件重入等原因残留触发，旧 id 的恢复也不得在新源上执行。
+      if (this.destroyed || this.progressId !== id) return;
       if (this.options.onSaveProgress) return;
       const saved = loadProgress(id);
       if (saved !== null && saved > 3 && saved < this.video.duration - PROGRESS_END_GUARD) {
@@ -794,6 +837,9 @@ export class SweetPlayer {
     });
     listen('timeupdate', () => {
       this.controls.updateTime();
+      // 只记录正向播放位置：换源重置 currentTime=0 也会触发 timeupdate，
+      // 那个 0 不能覆盖真实观看位置，否则连续快速切换画质会从 0 恢复
+      if (v.currentTime > 0) this.lastPlaybackPosition = v.currentTime;
       // 兜底：timeupdate 只在 currentTime 前进时触发，说明确实在播放（非缓冲）。
       // iOS 原生 HLS 常虚发 stalled/waiting 却不补发 playing/canplay，导致转圈不消失。
       if (!v.paused && !v.seeking) this.state.hideLoading();
@@ -833,6 +879,8 @@ export class SweetPlayer {
     });
     listen('seeked', () => {
       log('原生事件', '跳转完成');
+      // 显式跳转完成后的位置是权威值（包括跳回开头的 0），同步给换源位置兜底
+      this.lastPlaybackPosition = v.currentTime;
       this.state.hideLoading();
     });
 
@@ -901,35 +949,85 @@ export class SweetPlayer {
   }
 
   /**
-   * reload/load 后等 loadedmetadata 再恢复进度并续播。
-   * - 用 AbortController 管理 listener：连点切换 / destroy 时 abort，避免悬挂监听。
-   * - currentSrc 校验：被后续 load 覆盖时 no-op，不误 seek。
-   * showErrorStateUi 与 handleQualitySelect 共用此 helper。
+   * 取切换 / 重试时应保留的播放位置。
+   * 正常情况下读 video.currentTime；连续快速切换时，上一次换源可能已把元素的
+   * currentTime 重置为 0（新源 metadata 尚未到达），此时用最近观测到的位置兜底，
+   * 保证最后一次切换带走的是真实观看位置而不是开头。
    */
-  private reloadAndRestore(time: number, paused: boolean, src?: string): void {
-    // 清理上一次未完成的 restore（连点切换场景）
+  private getResumableTime(): number {
+    return this.video.currentTime > 0 ? this.video.currentTime : this.lastPlaybackPosition;
+  }
+
+  /**
+   * 开启新一代进度恢复请求：abort 上一代控制器（经 signal 注册的 metadata 监听
+   * 会被立即移除）并递增身份序号。返回的 seq 是该请求的明确身份。
+   */
+  private beginRestoreRequest(): RestoreRequest {
     this.restoreAbort?.abort();
     const ac = new AbortController();
     this.restoreAbort = ac;
+    this.restoreSeq += 1;
+    return { seq: this.restoreSeq, signal: ac.signal };
+  }
+
+  /**
+   * 不作登记地作废当前所有恢复请求（公共 load / setId / destroy 换源时调用）：
+   * 旧监听随 abort 移除，seq 递增让任何残留回调的身份校验失败。
+   */
+  private invalidateRestoreRequests(): void {
+    this.restoreAbort?.abort();
+    this.restoreAbort = null;
+    this.restoreSeq += 1;
+  }
+
+  /** 恢复回调入口的身份校验：播放器已销毁或该代际已被更新的请求取代 */
+  private isRestoreRequestCurrent(seq: number): boolean {
+    return !this.destroyed && seq === this.restoreSeq;
+  }
+
+  /**
+   * 把一个恢复动作挂到指定代际的 `loadedmetadata` 上（once + 代际 signal）。
+   * 事件到达时先校验请求身份：过期请求（被更新的切换 / load / setId / destroy 作废）
+   * 绝不执行 action，因此不会写 currentTime，也不会在新源上触发续播。
+   */
+  private armMetadataRestore(req: RestoreRequest, action: () => void): void {
+    const handler = () => {
+      if (!this.isRestoreRequestCurrent(req.seq) || req.signal.aborted) return;
+      action();
+    };
+    this.video.addEventListener('loadedmetadata', handler, { once: true, signal: req.signal });
+  }
+
+  /**
+   * reload/load 后等 loadedmetadata 再恢复进度并续播。
+   * 每次调用都开启新的请求身份并作废上一次：
+   * - 连续快速切换 / 错误重试：只有最后一次请求能写入 currentTime、调用 play；
+   * - 同一地址被重复加载：地址字符串相同也能靠 seq 区分新旧请求，旧请求不生效；
+   * - 公共 load / setId / destroy 会经 invalidateRestoreRequests 作废本请求。
+   * showErrorStateUi 与 handleQualitySelect 共用此 helper。
+   */
+  private reloadAndRestore(time: number, paused: boolean, src?: string): void {
+    const req = this.beginRestoreRequest();
 
     const targetSrc = src ?? this.media.currentSrc;
     if (src) this.media.load(src);
     else this.media.reload();
+    log('播放器', `恢复请求 #${req.seq}: ${targetSrc} @ ${time}s${paused ? '（暂停）' : '（续播）'}`);
+
+    if (time > 0) this.lastPlaybackPosition = time;
 
     if (time <= 0) {
       if (!paused) void this.video.play().catch(() => {});
       return;
     }
-    const restore = () => {
-      if (this.media.currentSrc !== targetSrc) return; // 被后续 load 覆盖
+    this.armMetadataRestore(req, () => {
       try {
         this.video.currentTime = time;
       } catch {
         /* metadata 阶段可能仍拒绝 seek，忽略 */
       }
       if (!paused) void this.video.play().catch(() => {});
-    };
-    this.video.addEventListener('loadedmetadata', restore, { once: true, signal: ac.signal });
+    });
   }
 
   // ---------- 控制栏自动隐藏 ----------

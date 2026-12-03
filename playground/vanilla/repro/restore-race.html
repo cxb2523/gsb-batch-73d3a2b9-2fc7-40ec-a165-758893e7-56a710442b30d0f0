@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sweet Player — 进度恢复请求身份复现页</title>
+  <style>
+    body { margin: 0; background: #161616; color: #eee; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+    .wrap { max-width: 1000px; margin: 24px auto; padding: 0 16px 60px; }
+    h2 { margin: 0 0 8px; }
+    p.desc { color: #aaa; line-height: 1.7; font-size: 14px; }
+    .card { background: #1f1f1f; border: 1px solid #333; border-radius: 8px; padding: 16px; margin: 16px 0; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; }
+    button { padding: 8px 16px; border: 1px solid #444; border-radius: 6px; background: #2a2a2a; color: #eee; font-size: 13px; cursor: pointer; }
+    button:hover { background: #383838; border-color: #666; }
+    button.primary { background: #2563eb; border-color: #2563eb; }
+    button.primary:hover { background: #1d4ed8; }
+    input[type=file] { font-size: 13px; color: #ccc; }
+    #mount .player-stage { width: 100%; max-width: 720px; aspect-ratio: 16/9; margin: 12px 0; }
+    #log { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; line-height: 1.7; background: #101010; border: 1px solid #2c2c2c; border-radius: 6px; padding: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; }
+    .pass { color: #4ade80; }
+    .fail { color: #f87171; font-weight: 700; }
+    .info { color: #93c5fd; }
+    .muted { color: #888; }
+    code { background: #2a2a2a; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+    .files { font-size: 12.5px; color: #bbb; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>进度恢复「请求身份」复现页</h2>
+    <p class="desc">
+      本页用于复现/验证播放器在 <b>连续两次画质切换、同一地址重复加载、destroy 中断</b> 三类场景下的进度恢复行为。
+      页面通过 Vite 直接引用工作区里构建好的 <code>@sweet-player/core</code>（即本次修复后的产物）。
+      确定性检查用合成 <code>loadedmetadata</code> 事件驱动，<b>不需要真实视频文件</b>；
+      也可以选择本地 mp4 样例，走真实媒体加载观察。
+    </p>
+
+    <div class="card">
+      <div class="row">
+        <button class="primary" id="runDeterministic">运行确定性竞态检查（3 类场景 / 8 项断言）</button>
+        <span id="suiteStatus" class="muted">未运行</span>
+      </div>
+      <div id="log">点击按钮开始……</div>
+    </div>
+
+    <div class="card">
+      <b>用本地样例手动复现</b>
+      <p class="desc">
+        选择 1~3 个本地 mp4（例如 Big Buck Bunny / 任意剧集或画质文件）。第 1 个作为主源/旧集，
+        第 2 个作为画质切换目标或新集（只选 1 个时复用同一文件，正好覆盖「同地址重载」）。
+      </p>
+      <div class="row">
+        <input type="file" id="fileInput" accept="video/*" multiple />
+        <span class="files" id="fileList">未选择文件</span>
+      </div>
+      <div class="row">
+        <button id="runRealDoubleSwitch">场景 1：连续两次画质切换（真实文件）</button>
+        <button id="runRealSameUrl">场景 2：同地址重复加载（真实文件）</button>
+        <button id="runRealDestroy">场景 3：加载中途 destroy（真实文件）</button>
+      </div>
+      <div id="mount"></div>
+    </div>
+
+    <div class="card">
+      <b>如何看到修复前的 bug</b>
+      <p class="desc">
+        自动化对照（推荐）：在仓库根目录执行
+        <code>pnpm --filter @sweet-player/core test -- restoreRequest</code>；
+        若把 <code>packages/core/src/player.ts</code> 临时还原到修复前（<code>git checkout -- packages/core/src/player.ts</code>），
+        新测试中有 4 个用例必然失败，分别对应：快速切换位置被清零、同址 load 旧请求误跳 100s、
+        destroy 后延迟 seek 到 300s、setId+同址换源旧请求跳到 100s。恢复修复文件后全部通过。
+      </p>
+    </div>
+  </div>
+
+  <script type="module">
+    import { SweetPlayer } from '@sweet-player/core';
+
+    const logEl = document.getElementById('log');
+    const suiteStatus = document.getElementById('suiteStatus');
+    const mount = document.getElementById('mount');
+    const lines = [];
+    function log(msg, cls = '') {
+      lines.push({ msg, cls });
+      logEl.innerHTML = lines
+        .map((l) => `<div class="${l.cls}">${escapeHtml(l.msg)}</div>`)
+        .join('');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+
+    let playCount = 0;
+    const origPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      playCount += 1;
+      log(`  · video.play() 被调用（src=${this.getAttribute('src') || this.currentSrc || '?'}）`, 'info');
+      return Promise.resolve();
+    };
+
+    function emitMetadata(video, duration = 600) {
+      Object.defineProperty(video, 'duration', { configurable: true, value: duration });
+      video.dispatchEvent(new Event('loadedmetadata'));
+    }
+    function setPaused(video, paused) {
+      Object.defineProperty(video, 'paused', { configurable: true, value: paused });
+    }
+    function openQuality(player) {
+      player.container.querySelector('.sp-settings .sp-btn').click();
+      player.container.querySelector('.sp-settings-row[data-key="quality"]').click();
+    }
+    function pickQuality(player, label) {
+      const items = [...player.container.querySelectorAll('.sp-settings-sub .sp-menu-item')];
+      const item = items.find((i) => i.textContent.trim() === label);
+      if (!item) throw new Error(`找不到画质项：${label}`);
+      item.click();
+    }
+    function newStagePlayer(options) {
+      const stage = document.createElement('div');
+      stage.className = 'player-stage';
+      mount.appendChild(stage);
+      return new SweetPlayer({ container: stage, src: '/primary.mp4', persist: false, ...options });
+    }
+    function assert(name, cond, extra) {
+      log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? `  [${extra}]` : ''}`, cond ? 'pass' : 'fail');
+      return cond;
+    }
+
+    // ---------- 确定性竞态套件（合成事件，无需文件） ----------
+    function runDeterministic() {
+      lines.length = 0;
+      logEl.innerHTML = '';
+      suiteStatus.textContent = '运行中……';
+      let passed = 0;
+      let total = 0;
+      const check = (name, cond, extra) => {
+        total += 1;
+        if (assert(name, cond, extra)) passed += 1;
+      };
+
+      try {
+        // 场景 2 变体：公共 load 同地址必须作废挂起的画质恢复
+        {
+          playCount = 0;
+          const p = newStagePlayer({ qualities: [{ label: 'Same', value: 'same', src: '/same.mp4' }] });
+          const v = p.video;
+          emitMetadata(v);
+          playCount = 0;
+          v.currentTime = 100;
+          setPaused(v, false);
+          openQuality(p);
+          pickQuality(p, 'Same');
+          p.load('/same.mp4');
+          v.currentTime = 0;
+          emitMetadata(v);
+          check('场景2 同址 load 后旧恢复不写入 (currentTime=0)', v.currentTime === 0, `ct=${v.currentTime}`);
+          check('场景2 旧请求不触发续播 (play=0)', playCount === 0, `play=${playCount}`);
+          p.destroy();
+        }
+
+        // 场景 3：destroy 中断 restore() 延迟 seek
+        {
+          const p = newStagePlayer({ id: 'repro-destroy' });
+          const v = p.video;
+          Object.defineProperty(v, 'duration', { configurable: true, value: 600 });
+          p.restore({ time: 300 });
+          p.destroy();
+          v.dispatchEvent(new Event('loadedmetadata'));
+          check('场景3 destroy 后迟到 metadata 不 seek (ct=0)', v.currentTime === 0, `ct=${v.currentTime}`);
+        }
+
+        // 场景 1：连续两次不同地址切换，最后一次为准
+        {
+          playCount = 0;
+          const p = newStagePlayer({
+            qualities: [
+              { label: 'A', value: 'a', src: '/a.mp4' },
+              { label: 'B', value: 'b', src: '/b.mp4' },
+            ],
+          });
+          const v = p.video;
+          emitMetadata(v);
+          playCount = 0;
+          v.currentTime = 100;
+          setPaused(v, false);
+          openQuality(p);
+          pickQuality(p, 'A');
+          v.currentTime = 220;
+          openQuality(p);
+          pickQuality(p, 'B');
+          emitMetadata(v);
+          check('场景1 最后一次切换位置生效 (ct=220)', v.currentTime === 220, `ct=${v.currentTime}`);
+          check('场景1 仅最新请求续播一次 (play=1)', playCount === 1, `play=${playCount}`);
+          p.destroy();
+        }
+
+        // 场景 1 变体：快速切换时 currentTime 被重置为 0，位置兜底 + 暂停态保留
+        {
+          playCount = 0;
+          const p = newStagePlayer({
+            qualities: [
+              { label: 'A', value: 'a', src: '/a2.mp4' },
+              { label: 'B', value: 'b', src: '/b2.mp4' },
+            ],
+          });
+          const v = p.video;
+          emitMetadata(v);
+          playCount = 0;
+          v.currentTime = 300;
+          v.dispatchEvent(new Event('timeupdate'));
+          setPaused(v, true);
+          openQuality(p);
+          pickQuality(p, 'A');
+          v.currentTime = 0; // 模拟上一次换源重置
+          openQuality(p);
+          pickQuality(p, 'B');
+          emitMetadata(v);
+          check('场景1 重置后用最近位置兜底 (ct=300)', v.currentTime === 300, `ct=${v.currentTime}`);
+          check('场景1 暂停态保留 (play=0)', playCount === 0, `play=${playCount}`);
+          p.destroy();
+        }
+
+        // setId + 同地址换源叠加
+        {
+          playCount = 0;
+          const p = newStagePlayer({
+            id: 'ep1',
+            qualities: [{ label: 'HD', value: 'hd', src: '/shared.mp4' }],
+          });
+          const v = p.video;
+          emitMetadata(v);
+          playCount = 0;
+          v.currentTime = 100;
+          setPaused(v, false);
+          openQuality(p);
+          pickQuality(p, 'HD');
+          v.currentTime = 0;
+          p.setId('ep2');
+          p.load('/shared.mp4');
+          emitMetadata(v);
+          check('setId+同址换源 旧画质恢复作废 (ct=0)', v.currentTime === 0, `ct=${v.currentTime}`);
+          check('setId+同址换源 旧请求不续播 (play=0)', playCount === 0, `play=${playCount}`);
+          p.destroy();
+        }
+      } catch (e) {
+        check('脚本异常', false, String(e && e.stack || e));
+      }
+
+      suiteStatus.textContent = `${passed}/${total} 通过`;
+      suiteStatus.className = passed === total ? 'pass' : 'fail';
+      document.getElementById('suiteStatus').setAttribute('data-done', '1');
+    }
+
+    document.getElementById('runDeterministic').addEventListener('click', runDeterministic);
+    if (location.search.includes('auto=1')) runDeterministic();
+
+    // ---------- 本地真实样例 ----------
+    const fileInput = document.getElementById('fileInput');
+    const fileList = document.getElementById('fileList');
+    let sampleUrls = [];
+    fileInput.addEventListener('change', () => {
+      for (const url of sampleUrls) URL.revokeObjectURL(url);
+      sampleUrls = [...fileInput.files].map((f) => URL.createObjectURL(f));
+      fileList.textContent = [...fileInput.files].map((f) => `${f.name} (${(f.size / 1024 / 1024).toFixed(1)}MB)`).join('、') || '未选择文件';
+    });
+
+    function requireSamples(n) {
+      if (sampleUrls.length === 0) {
+        log('请先选择本地 mp4 样例文件', 'fail');
+        return false;
+      }
+      return true;
+    }
+
+    function attachRealLogging(player, tag) {
+      const v = player.video;
+      for (const ev of ['loadedmetadata', 'timeupdate', 'seeked', 'error', 'playing', 'pause']) {
+        v.addEventListener(ev, () => {
+          if (ev === 'timeupdate' || ev === 'pause' || ev === 'loadedmetadata' || ev === 'seeked') {
+            log(`[${tag}] 事件 ${ev}: currentTime=${v.currentTime.toFixed(2)} duration=${Number.isFinite(v.duration) ? v.duration.toFixed(1) : 'NaN'} paused=${v.paused}`, 'info');
+          } else {
+            log(`[${tag}] 事件 ${ev}${v.error ? ' code=' + v.error.code : ''}`, ev === 'error' ? 'fail' : 'info');
+          }
+        });
+      }
+    }
+
+    document.getElementById('runRealDoubleSwitch').addEventListener('click', () => {
+      if (!requireSamples()) return;
+      const a = sampleUrls[0];
+      const b = sampleUrls[1] ?? sampleUrls[0];
+      const p = newStagePlayer({
+        src: a,
+        title: '真实样例：连续两次画质切换',
+        qualities: [
+          { label: '样例 A', value: 'a', src: a },
+          { label: '样例 B', value: 'b', src: b },
+        ],
+      });
+      attachRealLogging(p, '双切换');
+      log('已创建播放器；请在画面里播放到任意位置后，用页面上的设置菜单连续切换两个画质档（脚本也会自动演示一次）', 'muted');
+      setTimeout(() => {
+        try {
+          openQuality(p); pickQuality(p, '样例 A');
+          setTimeout(() => {
+            openQuality(p); pickQuality(p, '样例 B');
+            log('已自动连续触发两次切换；观察最终 currentTime 是否保留切换前位置、且只有最后一次请求生效', 'info');
+          }, 300);
+        } catch (e) { log(String(e), 'fail'); }
+      }, 800);
+    });
+
+    document.getElementById('runRealSameUrl').addEventListener('click', () => {
+      if (!requireSamples()) return;
+      const u = sampleUrls[0];
+      const p = newStagePlayer({
+        src: u,
+        title: '真实样例：同地址重复加载',
+        qualities: [{ label: '同一文件', value: 'same', src: u }],
+      });
+      attachRealLogging(p, '同址重载');
+      setTimeout(() => {
+        try {
+          openQuality(p); pickQuality(p, '同一文件'); // 第一次带位置恢复的加载
+          setTimeout(() => {
+            p.load(u); // 同一地址再次公共 load —— 旧恢复请求必须作废
+            log('已对同一地址再次 load；旧画质恢复不应再把时间写回', 'info');
+          }, 200);
+        } catch (e) { log(String(e), 'fail'); }
+      }, 800);
+    });
+
+    document.getElementById('runRealDestroy').addEventListener('click', () => {
+      if (!requireSamples()) return;
+      const p = newStagePlayer({ src: sampleUrls[0], title: '真实样例：destroy 中断' });
+      attachRealLogging(p, 'destroy');
+      setTimeout(() => {
+        p.restore({ time: 10 }); // 若 metadata 未到则挂起延迟 seek
+        p.destroy();
+        log('已 destroy；若之后控制台/日志没有新的 currentTime 写入，说明无残留 seek/监听', 'info');
+      }, 300);
+    });
+  </script>
+</body>
+</html>

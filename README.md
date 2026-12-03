@@ -252,9 +252,13 @@ my-themes/space/
   4 at a time, into a temp file. It streams to the browser with HTTP range support, so playback
   starts as soon as the first pieces arrive. Seeking to a part that isn't downloaded yet moves the
   download there.
-- **Cleanup.** Files are deleted when an episode ends, when the player closes, when another episode
-  starts, after 30 minutes without playback, and whenever the server starts or stops. At most two
-  episodes are on disk at once (the current one and the next).
+- **Cleanup.** The server decides what stays on disk. Each browser page has a session and sends every
+  `prepare` (the episode being watched plus the one prefetched next) and `release` (finished, closed,
+  hidden) with a sequence number, so a notification that arrives late can't undo a newer decision. Only
+  files no page still wants are deleted — at an episode's end, on close, after 30 minutes without
+  playback, and when the server starts or stops. At most a couple of episodes are on disk at once
+  (the current one and the next). Downloads are shared per episode, so concurrent requests for the
+  same one never write two temp files, and a failed or cancelled download removes its partial file.
 - **Previews.** ffmpeg grabs a frame from the middle of each episode through a local endpoint that
   fetches only the bytes it needs, a few MB rather than the whole file. The frames are cached as
   small JPEGs in `data/thumbs`.
@@ -263,6 +267,14 @@ my-themes/space/
   `localStorage`. A few lines at the top of the page copy it into a cookie, which is the only way the
   server can see it, and reload once if the two ever differ.
 - **Progress.** Saved in the browser's `localStorage`. There's no database and no accounts.
+
+## Tests
+
+`npm test` runs the temp-download retention tests. They use a fake Telegram client and a temporary
+cache folder, so no account, login or real channel is needed. They cover the retain set (current
+episode + prefetched next), late/out-of-order release notifications, concurrent prepares for one
+episode, cleanup after a failed or cancelled download, idle sweeping, and the `prepare`, `release`
+and `video` HTTP routes.
 
 ## License
 

@@ -308,7 +308,19 @@
   let statusTimer = null;
   let countdownTimer = null;
   let lastSave = 0;
-  let prefetched = null;
+  let prefetched = null; // id of the episode this page has asked to prefetch
+  // Retention requests travel with this page's session id and a sequence number that increases with
+  // every decision. The server ignores anything older than the last decision it applied, so a beacon
+  // that arrives late (or a prepare racing a close) can never undo a newer state.
+  let requestSeq = 0;
+  const sessionId = (() => {
+    try {
+      return crypto.randomUUID();
+    } catch {
+      return `s-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+  })();
+  const nextSeq = () => ++requestSeq;
 
   const api = (path, body) =>
     fetch(path, {
@@ -316,9 +328,12 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body || {}),
     }).then((r) => r.json());
+  // `ids` present → those episodes are no longer needed; absent → everything this page asked for.
   const release = (ids) => {
-    const body = new Blob([JSON.stringify(ids ? { ids } : {})], { type: "application/json" });
-    if (!navigator.sendBeacon?.("/api/episodes/release", body)) api("/api/episodes/release", ids ? { ids } : {}).catch(() => {});
+    const body = JSON.stringify({ session: sessionId, seq: nextSeq(), ...(ids ? { ids } : {}) });
+    const blob = new Blob([body], { type: "application/json" });
+    if (!navigator.sendBeacon?.("/api/episodes/release", blob))
+      api("/api/episodes/release", JSON.parse(body)).catch(() => {});
   };
 
   function play(ep) {
@@ -335,13 +350,18 @@
     startLoader(ep);
     document.body.style.overflow = "hidden";
 
-    // Deletes every other downloaded episode on the server and starts this one.
-    api(`/api/episodes/${ep.id}/prepare`, {}).catch(() => {});
+    // One request expresses the whole retain set: this episode plus the next one (if any), which may
+    // already be prefetched. Everything else on disk is deleted by the server, unless another page
+    // still wants it.
+    const seq = nextSeq();
+    api(`/api/episodes/${ep.id}/prepare`, { session: sessionId, seq, keep: next ? [next.id] : [] }).catch(() => {});
 
     const p = prog(ep);
     const resumeAt = p && p.t > 5 && (!p.d || p.t < p.d * 0.93) ? p.t : 0;
     setControls(false); // the browser's own spinner would show next to ours
-    video.src = `/api/episodes/${ep.id}/video`;
+    // The session/seq let the server serve a range request that races the prepare, and refuse one
+    // it knows was superseded by a release.
+    video.src = `/api/episodes/${ep.id}/video?session=${encodeURIComponent(sessionId)}&seq=${seq}`;
     video.dataset.resume = resumeAt;
     // Calling play() right inside the click keeps autoplay-with-sound allowed on phones/tablets.
     video.play().catch(() => {});
@@ -352,19 +372,22 @@
   }
 
   async function pollStatus() {
-    if (!current) return;
+    const ep = current;
+    if (!ep) return;
     try {
-      const r = await fetch(`/api/episodes/${current.id}/status`);
+      const r = await fetch(`/api/episodes/${ep.id}/status`);
       if (!r.ok) return;
       const s = await r.json();
+      if (current !== ep) return; // the viewer switched or closed while this was in flight
       if (s.error) return showError();
-      // When this episode is fully here, quietly get the next one ready.
+      // When this episode is fully here, quietly get the next one ready. Its retain set still
+      // includes this episode, so the prefetch can't be swept away while it is watched.
       if (s.complete) {
         clearInterval(statusTimer);
-        const next = nextOf(current);
-        if (next && !prefetched) {
+        const next = nextOf(ep);
+        if (next && prefetched !== next.id) {
           prefetched = next.id;
-          api(`/api/episodes/${next.id}/prepare`, { keep: [current.id] }).catch(() => {});
+          api(`/api/episodes/${next.id}/prepare`, { session: sessionId, seq: nextSeq(), keep: [ep.id] }).catch(() => {});
         }
       }
     } catch {}
@@ -487,7 +510,7 @@
     if (!current) return;
     saved.progress[keyOf(current)] = { t: 0, d: video.duration, w: true, u: Date.now() };
     persist();
-    release([current.id]); // done watching → delete it from disk
+    release([current.id]); // done watching → this episode is no longer needed (the next one is kept)
     const next = nextOf(current);
     if (next) startCountdown(next);
     else closePlayer();
@@ -521,6 +544,7 @@
     video.removeAttribute("src");
     video.load();
     current = null;
+    prefetched = null;
     $("player").hidden = true;
     document.body.style.overflow = "";
     exitFullscreen();
@@ -557,9 +581,24 @@
   ["mousemove", "touchstart", "click"].forEach((ev) => $("player").addEventListener(ev, wakeControls, { passive: true }));
   video.addEventListener("pause", wakeControls);
 
-  window.addEventListener("pagehide", () => {
+  window.addEventListener("pagehide", (e) => {
     saveProgress(true);
+    // Hidden/unloaded while watching: nothing this page asked for is needed anymore. This is also
+    // the last chance to tell the server (sendBeacon survives the unload); if the page comes back
+    // from the back/forward cache instead, pageshow restores the retain set below.
     if (current) release();
+  });
+  window.addEventListener("pageshow", (e) => {
+    // The page was frozen with the player open (pagehide released everything). Ask for the current
+    // episode and its prefetched successor again, with the video element pointed at the new seq.
+    if (!e.persisted || !current) return;
+    const next = nextOf(current);
+    const seq = nextSeq();
+    api(`/api/episodes/${current.id}/prepare`, { session: sessionId, seq, keep: next ? [next.id] : [] }).catch(() => {});
+    video.src = `/api/episodes/${current.id}/video?session=${encodeURIComponent(sessionId)}&seq=${seq}`;
+    video.dataset.resume = video.currentTime || 0;
+    prefetched = null;
+    video.play().catch(() => {});
   });
   document.addEventListener("visibilitychange", () => document.hidden && saveProgress(true));
 

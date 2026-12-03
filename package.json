@@ -11,7 +11,9 @@
     "service:uninstall": "scripts/service.sh uninstall",
     "service:status": "scripts/service.sh status",
     "service:logs": "scripts/service.sh logs",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node scripts/retention-test.js",
+    "test:retention": "node scripts/retention-test.js"
   },
   "dependencies": {
     "big-integer": "^1.6.52",

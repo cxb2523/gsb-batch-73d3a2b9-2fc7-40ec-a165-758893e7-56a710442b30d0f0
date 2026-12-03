@@ -7,6 +7,7 @@ const { scan, loadCache, saveCache, organize } = require("./lib/catalog");
 const { createLooks } = require("./lib/config");
 const { renderPage, renderManifest, renderThemeCss } = require("./lib/page");
 const { DownloadManager } = require("./lib/downloads");
+const { createEpisodeRouter } = require("./lib/routes");
 const { ThumbService } = require("./lib/thumbs");
 const { announce } = require("./lib/mdns");
 
@@ -143,20 +144,15 @@ app.post("/api/catalog/refresh", async (req, res) => {
   }
 });
 
-// Start downloading an episode. `keep` lists other episode ids to keep (the prefetched next episode);
-// anything else on disk is deleted.
-app.post("/api/episodes/:id/prepare", async (req, res) => {
-  const entry = byId.get(Number(req.params.id));
-  if (!entry) return res.status(404).json({ error: "Unknown episode" });
-  const keep = (req.body?.keep || []).map(Number).filter((id) => byId.has(id));
-  try {
-    const d = await downloads.prepare(entry, keep);
-    res.json(d.status());
-  } catch (e) {
-    console.error(e);
-    res.status(502).json({ error: e.message });
-  }
+app.get("/api/episodes/:id/status", (req, res) => {
+  const d = downloads.get(Number(req.params.id));
+  if (!d) return res.status(404).json({ error: "Not downloading" });
+  res.json(d.status());
 });
+
+// prepare / release / video live in lib/routes.js, and all retention decisions go through the
+// DownloadManager (lib/downloads.js). Add these after the catalog routes above.
+app.use(createEpisodeRouter({ entryOf: (id) => byId.get(id), downloads }));
 
 // Episode preview image (generated on first request, then cached).
 app.get("/api/episodes/:id/thumb", async (req, res) => {
@@ -172,76 +168,6 @@ app.get("/api/episodes/:id/raw", (req, res) => {
   const entry = byId.get(Number(req.params.id));
   if (!local || !entry) return res.status(404).end();
   thumbs.serveRange(entry, req, res);
-});
-
-app.get("/api/episodes/:id/status", (req, res) => {
-  const d = downloads.get(Number(req.params.id));
-  if (!d) return res.status(404).json({ error: "Not downloading" });
-  res.json(d.status());
-});
-
-// Delete episode files. Called when an episode ends or the player closes (via sendBeacon, hence POST).
-app.post("/api/episodes/release", async (req, res) => {
-  const ids = req.body?.ids;
-  if (Array.isArray(ids)) for (const id of ids) await downloads.release(Number(id));
-  else await downloads.releaseAll();
-  res.json({ ok: true });
-});
-
-// Streams an episode with HTTP range support, waiting for chunks that are still downloading.
-app.get("/api/episodes/:id/video", async (req, res) => {
-  const id = Number(req.params.id);
-  const entry = byId.get(id);
-  if (!entry) return res.status(404).end();
-  let d = downloads.get(id);
-  if (!d) {
-    try {
-      d = await downloads.prepare(entry, [...downloads.active.keys()]);
-    } catch (e) {
-      return res.status(502).end();
-    }
-  }
-  d.lastAccess = Date.now();
-
-  const size = d.size;
-  let start = 0;
-  let end = size - 1;
-  const range = req.headers.range && /bytes=(\d*)-(\d*)/.exec(req.headers.range);
-  if (range) {
-    if (range[1] === "" && range[2] !== "") {
-      start = Math.max(0, size - Number(range[2]));
-    } else {
-      start = Number(range[1] || 0);
-      if (range[2] !== "") end = Math.min(Number(range[2]), size - 1);
-    }
-    if (start >= size || start > end) {
-      return res.status(416).set("Content-Range", `bytes */${size}`).end();
-    }
-    res.status(206).set("Content-Range", `bytes ${start}-${end}/${size}`);
-  }
-  res.set({
-    "Accept-Ranges": "bytes",
-    "Content-Length": String(end - start + 1),
-    "Content-Type": entry.mime.startsWith("video/") ? entry.mime : "video/mp4",
-    "Cache-Control": "no-store",
-  });
-
-  let closed = false;
-  req.on("close", () => (closed = true));
-  const STEP = 256 * 1024;
-  try {
-    for (let pos = start; pos <= end && !closed; pos += STEP) {
-      const last = Math.min(pos + STEP - 1, end);
-      await d.waitFor(pos, last);
-      if (closed) break;
-      d.lastAccess = Date.now();
-      const buf = await d.read(pos, last - pos + 1);
-      if (!res.write(buf)) await new Promise((r) => res.once("drain", r));
-    }
-    res.end();
-  } catch {
-    res.destroy();
-  }
 });
 
 function lanAddresses() {

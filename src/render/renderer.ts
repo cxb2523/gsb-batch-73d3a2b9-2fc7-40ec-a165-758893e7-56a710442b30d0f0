@@ -5,12 +5,12 @@
 import type {
   AnimalInstance, AvatarConfig, BeastInstance, FarmPlot, GameState, Placement, Terrain,
 } from '../core/types';
-import { buildTerrain } from '../core/island';
 import { buildingDef } from '../core/registry';
 import { cropView } from '../core/crops';
 import { animalPhase } from '../core/animals';
 import { WATER_COOLDOWN_MS } from '../core/balance';
 import { Camera } from './camera';
+import { TerrainCache } from './terrain-cache';
 import { isoX, isoY, TILE_H, TILE_W } from './iso';
 import { charKey, drawSprite } from './sprites';
 
@@ -77,6 +77,8 @@ export class Renderer {
   readonly canvas: HTMLCanvasElement;
   readonly ctx: CanvasRenderingContext2D;
   readonly camera = new Camera();
+  /** 地形按 (seed, tier) 缓存：同岛复用，扩岛（tier 变化）自动失效重建 */
+  private readonly terrainCache = new TerrainCache();
   private dpr = 1;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -104,7 +106,9 @@ export class Renderer {
     ctx.fillStyle = '#4aa8d8';
     ctx.fillRect(0, 0, camera.viewW, camera.viewH);
 
-    const terrain = buildTerrain(scene.seed, scene.islandTier);
+    // 同一 (seed, tier) 复用缓存地形；tier 变化时 TerrainCache 会失效重建，
+    // 保证扩岛后画的一定是新岛而不是旧网格。
+    const terrain = this.terrainCache.get(scene.seed, scene.islandTier);
     const size = terrain.length;
 
     // 可视格范围粗裁剪
@@ -318,7 +322,7 @@ export class Renderer {
   }
 
   centerOnIsland(scene: RenderScene): void {
-    const size = buildTerrain(scene.seed, scene.islandTier).length;
+    const size = this.terrainCache.get(scene.seed, scene.islandTier).length;
     this.camera.centerOnTile(size / 2 - 0.5, size / 2 - 0.5);
   }
 }

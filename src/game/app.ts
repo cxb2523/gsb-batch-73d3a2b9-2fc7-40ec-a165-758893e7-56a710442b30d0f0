@@ -35,6 +35,7 @@ import { closePanel, isPanelOpen } from '../ui/modal';
 import { floatText, toast } from '../ui/toast';
 import { startFishing } from './fishing';
 import { startBattle } from './battle';
+import { CameraFocusGate, revalidateAfterExpand } from './island-sync';
 import { fmtDuration, t, tl } from '../i18n';
 import { setMusic, setSound, sfx, startBgm } from '../audio/sound';
 
@@ -63,6 +64,8 @@ export class App {
   private hover: { tx: number; ty: number } | null = null;
   private playerActor: SceneActor;
   private walkTarget: { x: number; y: number; cb: (() => void) | null } | null = null;
+  /** 扩岛后相机重新聚焦闸门：同一 (seed, tier) 只聚焦一次 */
+  private readonly focusGate = new CameraFocusGate();
   private lastSave = 0;
   private running = true;
   private raf = 0;
@@ -91,6 +94,8 @@ export class App {
 
     this.bindInput(canvas);
     this.renderer.centerOnIsland(sceneFromState(state));
+    // 记住初始岛屿：首帧不算“扩岛”，避免主循环重复聚焦覆盖玩家视角
+    this.focusGate.observe(state.seed, state.islandTier);
     window.addEventListener('resize', () => this.renderer.resize());
     window.addEventListener('beforeunload', () => this.save());
     document.addEventListener('visibilitychange', () => {
@@ -182,7 +187,9 @@ export class App {
       case 'expand':
         sfx('levelup');
         toast(t('msg.expanded'), 'good');
-        this.renderer.centerOnIsland(sceneFromState(this.state));
+        // 扩岛成功：按新地形再校验进行中的行走/悬停/编辑态。
+        // 相机不在事件里直接动 —— 交给主循环的聚焦闸门，保证只重新聚焦一次。
+        this.handleIslandExpanded();
         break;
       case 'achievement':
         sfx('quest');
@@ -204,6 +211,22 @@ export class App {
       default:
         break;
     }
+  }
+
+  /**
+   * 扩岛成功后的状态再校验（核心状态已更新 islandTier，这里对齐交互层）：
+   * 行走目标/悬停格按新地形重判；编辑摆放非法则沿用 cancelEdit 取消并退款。
+   * 相机不在这里动 —— 由主循环的聚焦闸门在下次组装场景时聚焦一次。
+   */
+  private handleIslandExpanded(): void {
+    const result = revalidateAfterExpand(this.state, this.walkTarget, this.hover, this.edit);
+    if (result.walkCancelled) {
+      this.walkTarget = null;
+      this.playerActor.walking = false;
+    }
+    if (result.hoverCleared) this.hover = null;
+    if (result.placingCancelled) toast(t('ui.cancel'), 'info');
+    if (result.movingCancelledUid !== null) toast(t('ui.cancel'), 'info');
   }
 
   private playerScreenX(): number {
@@ -763,6 +786,11 @@ export class App {
     }
 
     const scene = sceneFromState(this.state);
+    // 扩岛（seed/tier 变化）后由聚焦闸门放行一次重新对准新岛中心；
+    // tier 未变时 observe 返回 false，玩家手动平移/缩放不会被覆盖。
+    if (this.focusGate.observe(scene.seed, scene.islandTier)) {
+      this.renderer.centerOnIsland(scene);
+    }
     this.playerActor.avatar = this.state.player.avatar;
     scene.actors = [{ ...this.playerActor, name: this.state.player.name }];
     if (this.hover) {

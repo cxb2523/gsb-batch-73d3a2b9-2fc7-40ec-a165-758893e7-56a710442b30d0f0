@@ -28,6 +28,10 @@ export class Sequencer implements Terminable {
         }, false))
     }
 
+    get isPlaying(): boolean {
+        return -1 < this.intervalId
+    }
+
     start(): void {
         if (-1 < this.intervalId) {
             return
@@ -35,6 +39,8 @@ export class Sequencer implements Terminable {
         if (this.context.state !== 'running') {
             this.context.resume().then(() => null)
         }
+        // Re-base the wall-clock anchor on (re)start. absoluteTime is left untouched,
+        // so resuming continues exactly at the bar position where pause() left off.
         this.nextScheduleTime = this.currentSeconds() + Sequencer.LOOK_AHEAD_TIME
         this.intervalId = setInterval(() => {
             const now = this.currentSeconds()
@@ -62,10 +68,24 @@ export class Sequencer implements Terminable {
         }
     }
 
+    /**
+     * Halts scheduling without losing the play position: the interval is cleared so
+     * absoluteTime stops advancing and no further `moving` notifications are fired.
+     * Calling start() afterwards resumes from the same absoluteTime (no skipped or
+     * duplicated block), anchored to a fresh wall-clock schedule time.
+     */
     pause(): void {
         if (-1 === this.intervalId) return
         clearInterval(this.intervalId)
         this.intervalId = -1
+    }
+
+    /**
+     * Resumes scheduling from the bar position preserved by pause().
+     * Equivalent to start(), which is a no-op while already playing.
+     */
+    resume(): void {
+        this.start()
     }
 
     stop(): void {

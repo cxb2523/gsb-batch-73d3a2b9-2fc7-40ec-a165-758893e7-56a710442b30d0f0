@@ -18,6 +18,9 @@ export class Sequencer {
             this.absoluteTime = this.barsToSeconds(bars);
         }, false));
     }
+    get isPlaying() {
+        return -1 < this.intervalId;
+    }
     start() {
         if (-1 < this.intervalId) {
             return;
@@ -55,6 +58,9 @@ export class Sequencer {
             return;
         clearInterval(this.intervalId);
         this.intervalId = -1;
+    }
+    resume() {
+        this.start();
     }
     stop() {
         this.pause();

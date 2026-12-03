@@ -16,10 +16,12 @@ export declare class Sequencer implements Terminable {
     blockPosition: number;
     blockComplete: number;
     constructor(context: AudioContext, bpm?: ObservableValue<number>);
+    get isPlaying(): boolean;
     start(): void;
     toSeconds(barPosition: number): number;
     playMode(value: boolean): void;
     pause(): void;
+    resume(): void;
     stop(): void;
     currentSeconds(): number;
     barsToSeconds(bars: number): number;

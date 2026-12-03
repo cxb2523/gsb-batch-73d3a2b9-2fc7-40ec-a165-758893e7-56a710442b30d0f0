@@ -38,8 +38,44 @@ const showProgress = (() => {
     meter.style.transform = 'translate(-50%, 24px)'
     main.appendChild(meter)
 
+    // --- transport controls: play/pause and clear are one linked state chain ---
+    const controls = HTML.create('div', {class: 'controls'})
+    const playPauseButton = HTML.create('button', {
+        class: 'play-pause',
+        type: 'button',
+        title: 'Play / Pause (Space)'
+    })
+    const clearButton = HTML.create('button', {
+        class: 'clear',
+        type: 'button',
+        title: 'Clear circles (C)'
+    })
+    clearButton.textContent = 'clear [c]'
+    controls.append(playPauseButton, clearButton)
+    main.appendChild(controls)
+
+    const updateTransportUi = () => {
+        const playing = sound.isPlaying
+        playPauseButton.textContent = playing ? '❚❚ pause [space]' : '▶ play [space]'
+        playPauseButton.classList.toggle('is-paused', !playing)
+        document.body.classList.toggle('is-paused', !playing)
+        playPauseButton.setAttribute('aria-pressed', String(playing))
+    }
+
+    playPauseButton.addEventListener('click', () => {
+        sound.togglePlayback()
+        updateTransportUi()
+    })
+    clearButton.addEventListener('click', () => {
+        sound.clear()
+    })
+
     let introVisible = true
     window.addEventListener("pointerdown", event => {
+        // Clicks on the transport widgets must not spawn circles underneath them.
+        if (event.target instanceof Element && controls.contains(event.target)) {
+            return
+        }
         const rect = canvas.getBoundingClientRect()
         const mx = event.clientX - rect.x
         const my = event.clientY - rect.y
@@ -54,11 +90,21 @@ const showProgress = (() => {
         }
     })
     window.addEventListener("keydown", event => {
+        // Space toggles playback, C clears the canvas — the two never collide.
         if (event.code === "Space") {
-            solver.clear()
+            event.preventDefault()
+            if (!event.repeat) {
+                sound.togglePlayback()
+                updateTransportUi()
+            }
+        } else if (event.code === "KeyC") {
+            if (!event.repeat) {
+                sound.clear()
+            }
         }
     })
     sound.start()
+    updateTransportUi()
 
     // --- BOOT ENDS ---
     const frame = () => {

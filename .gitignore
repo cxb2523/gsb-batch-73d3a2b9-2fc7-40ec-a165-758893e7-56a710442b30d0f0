@@ -1,0 +1,9 @@
+*.log
+.DS_Store
+node_modules
+.cache
+dist
+.parcel-cache
+yarn.lock
+*.tgz
+.vscode

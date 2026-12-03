@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "verify": "node tests/run-verification.mjs",
+    "test": "node tests/run-verification.mjs"
   },
   "devDependencies": {
     "vite": "^8.3.8"

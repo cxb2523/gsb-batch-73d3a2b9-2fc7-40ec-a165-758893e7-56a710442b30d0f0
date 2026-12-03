@@ -84,6 +84,106 @@ function makeHall(r, busy, fixed) {
 }
 
 const cache = new Map();
+
+/* ---------- Cross-page sold-seat persistence ----------
+   The seat-selection page (index.html) and the show listing (shows.html)
+   share this module. A purchase completed on the seat page is recorded per
+   show id in localStorage; when either page builds the same show again the
+   labels are applied to hall.taken, so sold state survives full page loads
+   and stays scoped to the one show that was booked. */
+const SOLD_STORE_KEY = 'doomsday.soldSeats.v1';
+function readSoldStore() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SOLD_STORE_KEY) : null;
+    const obj = raw ? JSON.parse(raw) : {};
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch { return {}; }
+}
+const soldStore = readSoldStore(); // { [showId]: string[] (seat labels like "H9") }
+function writeSoldStore() {
+  try { localStorage.setItem(SOLD_STORE_KEY, JSON.stringify(soldStore)); } catch { /* private mode / disabled storage */ }
+}
+// "H9" -> { y: 7, x: 8 } using the same letter/number convention as bestSeats
+export function labelToXY(label) {
+  const m = /^([A-Z])(\d{1,2})$/.exec(String(label || '').trim().toUpperCase());
+  if (!m) return null;
+  const y = ROWS.indexOf(m[1]);
+  return y < 0 ? null : { y, x: Number(m[2]) - 1 };
+}
+function applyPersistedSold(show) {
+  const labels = soldStore[show.id];
+  if (!Array.isArray(labels)) return;
+  for (const label of labels) {
+    const p = labelToXY(label);
+    if (!p || !show.hall.taken[p.y] || p.x < 0 || p.x >= show.hall.width) continue;
+    show.hall.taken[p.y][p.x] = true;
+  }
+}
+// Record a successful purchase (seat labels) for a show. Persists across
+// page loads and immediately mutates the cached hall in this realm.
+export function markShowSeatsSold(showId, labels) {
+  if (!showId || !Array.isArray(labels)) return;
+  const set = new Set(soldStore[showId] || []);
+  labels.forEach(l => { if (typeof l === 'string' && /^[A-Z]\d{1,2}$/.test(l.trim().toUpperCase())) set.add(l.trim().toUpperCase()); });
+  soldStore[showId] = [...set];
+  writeSoldStore();
+  for (const day of [OPEN.from, OPEN.from + 1, DEFAULT_DATE, OPEN.to]) {
+    const list = cache.get(day);
+    if (!list) continue;
+    const show = list.find(s => s.id === showId);
+    if (show) { applyPersistedSold(show); break; }
+  }
+}
+export function soldLabelsFor(showId) {
+  return Array.isArray(soldStore[showId]) ? [...soldStore[showId]] : [];
+}
+// Re-read the localStorage store and re-apply it to every cached show.
+// Used when the listing page is restored from the back/forward cache after a
+// purchase on the seat page (the cached `showsFor` lists predate the sale).
+export function refreshPersistedSold() {
+  const fresh = readSoldStore();
+  for (const k of Object.keys(soldStore)) delete soldStore[k];
+  Object.assign(soldStore, fresh);
+  for (const list of cache.values()) list.forEach(applyPersistedSold);
+}
+
+// The seat-selection page's hard-coded default was the featured 20:30 IMAX 3D
+// show at Aurora · Lower Parel (FEATURED.main === 2).
+export const DEFAULT_SHOW_ID = `${FEATURED.cinema}-${FEATURED.day}-${FEATURED.main}`;
+const RESOLVE_DAYS = [DEFAULT_DATE, OPEN.from, OPEN.from + 1, OPEN.to];
+// Find a show by its globally unique id across every bookable date.
+export function resolveShow(id) {
+  if (!id || typeof id !== 'string') return null;
+  for (const day of RESOLVE_DAYS) {
+    const s = showsFor(day).find(x => x.id === id);
+    if (s) return s;
+  }
+  return null;
+}
+// Fallback when the URL carries no/unknown show: the original default show.
+export function defaultShow() {
+  return resolveShow(DEFAULT_SHOW_ID) || showsFor(FEATURED.day).find(s => s.featured) || null;
+}
+// Validate the `seats` query value against a show's hall geometry.
+export function parseSeatLabels(show, raw) {
+  if (!show || !raw) return [];
+  const out = [];
+  for (const part of String(raw).split(',')) {
+    const label = part.trim().toUpperCase();
+    const p = labelToXY(label);
+    if (!p || p.y >= show.hall.rows || p.x >= show.hall.width) continue;
+    out.push({ label, y: p.y, x: p.x, taken: !!show.hall.taken[p.y][p.x] });
+  }
+  return out;
+}
+
+// All shows of the same cinema on the same date (powers the time chips on
+// the seat page, so in-page switching stays inside one session family).
+export function siblingShows(show) {
+  return showsFor(show.day).filter(s => s.cinema.id === show.cinema.id)
+    .sort((a, b) => a.mins - b.mins);
+}
+
 // All shows for one date (day of month, December 2026)
 export function showsFor(day) {
   if (cache.has(day)) return cache.get(day);
@@ -123,6 +223,9 @@ export function showsFor(day) {
     });
   }
   cache.set(day, list);
+  // Apply purchases made on the seat page (localStorage) to every show,
+  // including ones built earlier in this realm via the cache.
+  list.forEach(applyPersistedSold);
   return list;
 }
 

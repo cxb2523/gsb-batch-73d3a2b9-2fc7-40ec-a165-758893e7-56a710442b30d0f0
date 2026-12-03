@@ -10,6 +10,12 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { seats, rows, state, rnd, PITCH, REC_PITCH } from './data.js';
 
 // 3D cinema hall: room, seats, lighting, post-processing and the camera.
+//
+// The renderer, screen texture, materials, post chain and camera are created
+// once. Everything that depends on the active show's hall (room shell size,
+// risers, instanced seat geometry/colours, audience silhouettes) lives in
+// the `booking-hall` group and is torn down + rebuilt by buildHall()/
+// rebuildHall() when the URL show changes or the user switches session.
 
 const canvas = document.getElementById('gl');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, powerPreference:'high-performance' });
@@ -31,7 +37,7 @@ scene.environmentIntensity = 0.03;
 
 const camera = new THREE.PerspectiveCamera(52, innerWidth/innerHeight, 0.05, 80);
 
-/* ---------- procedural textures ---------- */
+/* ---------- procedural textures (shared across hall rebuilds) ---------- */
 function noiseCanvas(size, fn) {
   const c = document.createElement('canvas'); c.width = c.height = size;
   const g = c.getContext('2d'); const img = g.createImageData(size, size);
@@ -62,7 +68,7 @@ const carpetBump = tex(carpetC, 6, 6);
 const feltC = noiseCanvas(256, () => 90 + Math.random()*40);
 const feltBump = tex(feltC, 6, 6);
 
-/* ---------- materials ---------- */
+/* ---------- shared materials (never disposed on hall switch) ---------- */
 const M = {
   seat: new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.92, metalness:0, bumpMap:fabricBump, bumpScale:0.25 }),
   arm:  new THREE.MeshStandardMaterial({ color:0x121214, roughness:0.55, metalness:0.1 }),
@@ -80,56 +86,10 @@ const M = {
   exit: new THREE.MeshStandardMaterial({ color:0x000000, emissive:0x22ff88, emissiveIntensity:1.2 }),
 };
 
-/* ---------- room geometry ---------- */
-const lastRow = rows[rows.length-1];
-const ROOM = { w: 17, h: 8.6, back: lastRow.z + 2.6 };
-const add = (geo, mat, x, y, z, opts={}) => {
-  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z);
-  if (opts.ry) m.rotation.y = opts.ry; if (opts.rx) m.rotation.x = opts.rx;
-  m.receiveShadow = opts.recv !== false; m.castShadow = !!opts.cast;
-  scene.add(m); return m;
-};
-// floor
-add(new THREE.PlaneGeometry(ROOM.w, ROOM.back + 2), M.carpet, 0, 0, ROOM.back/2 - 1, { rx:-Math.PI/2 });
-// ceiling
-add(new THREE.PlaneGeometry(ROOM.w, ROOM.back + 2), M.ceil, 0, ROOM.h, ROOM.back/2 - 1, { rx:Math.PI/2 });
-// front wall + back wall
-add(new THREE.PlaneGeometry(ROOM.w, ROOM.h), M.mask, 0, ROOM.h/2, -0.6);
-add(new THREE.PlaneGeometry(ROOM.w, ROOM.h), M.wall, 0, ROOM.h/2, ROOM.back, { ry:Math.PI });
-// side walls with acoustic panels and LED strips
-for (const side of [-1, 1]) {
-  const x = side * ROOM.w/2;
-  add(new THREE.PlaneGeometry(ROOM.back + 1, ROOM.h), M.wall, x, ROOM.h/2, ROOM.back/2 - 0.5, { ry: -side*Math.PI/2 });
-  // panels
-  const pg = new THREE.BoxGeometry(0.08, 1, 1);
-  for (let z = 0.4; z < ROOM.back - 0.4; z += 1.25) {
-    const p = add(pg, M.wallPanel, x - side*0.05, 0, z + 0.6);
-    p.scale.set(1, ROOM.h - 1.2, 1.15); p.position.y = ROOM.h/2 + 0.2;
-  }
-  // vertical LED strips (front section, taper as in the reference)
-  const sg = new THREE.BoxGeometry(0.035, 1, 0.035);
-  for (let i = 0; i < 9; i++) {
-    const z = 0.9 + i * 0.95;
-    const top = ROOM.h - 0.5 - i * 0.28;
-    const bottom = 0.15 + Math.max(0, i - 4) * 0.25;
-    const s = add(sg, M.led, x - side*0.12, (top + bottom)/2, z, { recv:false });
-    s.scale.y = top - bottom;
-  }
-  // warm wash from strips
-  const wash = new THREE.RectAreaLight(0xffcf9a, 0.25, 8.6, ROOM.h - 1);
-  wash.position.set(x - side*0.15, ROOM.h/2, 4.7);
-  wash.lookAt(0, ROOM.h/2, 4.7);
-  scene.add(wash);
-  // exit sign near back
-  add(new THREE.BoxGeometry(0.04, 0.18, 0.5), M.exit, x - side*0.1, 2.8, ROOM.back - 1.2, { recv:false });
-}
+// Room envelope is recomputed per hall from the last row's depth.
+const ROOM = { w: 17, h: 8.6, back: 17.7 };
 
-// stage under screen
-const STAGE_D = 2.6;
-add(new THREE.BoxGeometry(ROOM.w - 0.4, 0.75, STAGE_D), M.stage, 0, 0.375, -0.6 + STAGE_D/2, { cast:false });
-add(new THREE.BoxGeometry(ROOM.w - 0.4, 0.02, 0.02), M.step, 0, 0.74, -0.6 + STAGE_D, { recv:false });
-
-// screen
+/* ---------- screen (persistent: screen.js draws the trailer into it) ---------- */
 const SCR = { w: 15.4, h: 6.5, y: 4.5, z: -0.45 }; // near wall-to-wall, IMAX-style
 const screenCanvas = document.createElement('canvas');
 screenCanvas.width = 1280; screenCanvas.height = 720;
@@ -142,59 +102,23 @@ screenTex.minFilter = THREE.LinearFilter;
 const screenGeo = new THREE.PlaneGeometry(SCR.w, SCR.h, 48, 1);
 { const p = screenGeo.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i); p.setZ(i, (x*x) * 0.012); } p.needsUpdate = true; screenGeo.computeVertexNormals(); }
 const screenMat = new THREE.MeshBasicMaterial({ map: screenTex, toneMapped:false, color: new THREE.Color(1.15,1.15,1.15) });
-add(screenGeo, screenMat, 0, SCR.y, SCR.z, { recv:false });
-// black masking frame
-for (const [w,h,x,y] of [[SCR.w+1.2,0.35,0,SCR.y+SCR.h/2+0.17],[SCR.w+1.2,0.3,0,SCR.y-SCR.h/2-0.15],[0.4,SCR.h,SCR.w/2+0.38,SCR.y],[0.4,SCR.h,-SCR.w/2-0.38,SCR.y]])
-  add(new THREE.BoxGeometry(w, h, 0.1), M.mask, x, y, SCR.z + 0.25);
+{
+  const sm = new THREE.Mesh(screenGeo, screenMat); sm.position.set(0, SCR.y, SCR.z); sm.receiveShadow = false; scene.add(sm);
+  // black masking frame
+  for (const [w,h,x,y] of [[SCR.w+1.2,0.35,0,SCR.y+SCR.h/2+0.17],[SCR.w+1.2,0.3,0,SCR.y-SCR.h/2-0.15],[0.4,SCR.h,SCR.w/2+0.38,SCR.y],[0.4,SCR.h,-SCR.w/2-0.38,SCR.y]]) {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.1), M.mask);
+    b.position.set(x, y, SCR.z + 0.25); scene.add(b);
+  }
+}
 // light cast by the screen (colour follows the film)
 const screenLight = new THREE.RectAreaLight(0x9fdc9f, 5, SCR.w, SCR.h);
 screenLight.position.set(0, SCR.y, SCR.z + 0.1);
 screenLight.lookAt(0, SCR.y, 10);
 scene.add(screenLight);
 
-// ceiling downlights
-const discG = new THREE.CylinderGeometry(0.07, 0.07, 0.02, 48);
-const ringG = new THREE.TorusGeometry(0.1, 0.015, 12, 48);
-const downs = [];
-for (const z of [3.2, 7.5, 11.5, 15.5]) for (const x of [-4.8, -1.6, 1.6, 4.8]) {
-  if (z === 3.2 && Math.abs(x) < 2) continue;
-  add(discG, M.down, x, ROOM.h - 0.01, z, { recv:false });
-  const r = add(ringG, M.metal, x, ROOM.h - 0.02, z, { rx:Math.PI/2, recv:false });
-  downs.push([x, z]);
-}
-// a few real spotlights (dimmed, "show mode")
-const spots = [];
-[[-4.8,7.5],[4.8,7.5],[-1.6,11.5],[1.6,11.5],[-4.8,15.5],[4.8,15.5]].forEach(([x,z], i) => {
-  const s = new THREE.SpotLight(0xffe6c4, 3, 0, 0.42, 0.9, 2);
-  s.position.set(x, ROOM.h - 0.05, z);
-  s.target.position.set(x, 0, z + 0.3);
-  s.castShadow = false;
-  s.shadow.mapSize.set(1024, 1024); s.shadow.bias = -0.0004; s.shadow.radius = 4;
-  scene.add(s, s.target); spots.push(s);
-});
-scene.add(new THREE.HemisphereLight(0x1a1a24, 0x080806, 0.06));
-
-/* ---------- risers & aisle lights ---------- */
-rows.forEach((row, r) => {
-  if (row.y > 0) {
-    const g = new THREE.BoxGeometry(ROOM.w - 0.02, row.y, (r === rows.length-1 ? ROOM.back - row.z + row.depth/2 : row.depth) + 0.02);
-    const zc = r === rows.length-1 ? (row.z - row.depth/2 + ROOM.back)/2 : row.z;
-    const m = add(g, M.riser, 0, row.y/2, zc);
-    // top carpet
-    const top = add(new THREE.PlaneGeometry(ROOM.w - 0.02, g.parameters.depth), M.carpet, 0, row.y + 0.002, zc, { rx:-Math.PI/2 });
-  }
-  // step lights at each aisle on riser front edge
-  const xs = [];
-  for (let b = 0; b < row.blocks.length - 1; b++) {
-    const a = row.blocks[b][row.blocks[b].length-1], c = row.blocks[b+1][0];
-    xs.push((a.x + c.x)/2);
-  }
-  xs.forEach(x => {
-    if (row.y > 0) add(new THREE.BoxGeometry(0.6, 0.02, 0.02), M.step, x, row.y - 0.05, row.z - row.depth/2 - 0.005, { recv:false });
-  });
-});
-
-/* ---------- seats (instanced) ---------- */
+/* ---------- per-hall construction / teardown ---------- */
+// Seat part geometries are reusable across rebuilds (shared CPU geometry;
+// each build creates fresh InstancedMeshes with their own instance buffers).
 const seatParts = {
   cushion: new RoundedBoxGeometry(0.54, 0.15, 0.52, 3, 0.06),
   back:    new RoundedBoxGeometry(0.56, 0.8, 0.15, 3, 0.07),
@@ -206,86 +130,225 @@ const seatParts = {
   recFoot: new RoundedBoxGeometry(0.62, 0.36, 0.14, 3, 0.06),
   recArm:  new RoundedBoxGeometry(0.13, 0.42, 0.8, 3, 0.05),
 };
-const std = seats.filter(s => !s.rec), rec = seats.filter(s => s.rec);
-function inst(geo, mat, n, cast=true) {
-  const m = new THREE.InstancedMesh(geo, mat, n);
-  m.castShadow = cast; m.receiveShadow = true; scene.add(m); return m;
-}
-const I = {
-  cushion: inst(seatParts.cushion, M.seat, std.length),
-  back:    inst(seatParts.back, M.seat, std.length),
-  head:    inst(seatParts.head, M.seat, std.length),
-  arm:     inst(seatParts.arm, M.arm, std.length + 6),
-  post:    inst(seatParts.post, M.metal, std.length + 6),
-  rCush:   inst(seatParts.recCush, M.seat, rec.length),
-  rBack:   inst(seatParts.recBack, M.seat, rec.length),
-  rFoot:   inst(seatParts.recFoot, M.seat, rec.length),
-  rArm:    inst(seatParts.recArm, M.arm, rec.length + 6),
-};
+
+let hallRoot = null;
+let hallGeos = null;   // Set of per-build geometries to dispose
+let hallMats = null;   // per-build materials to dispose
+let I = null;          // current instanced seat meshes
+
 const tmp = new THREE.Object3D(), base = new THREE.Matrix4(), local = new THREE.Matrix4(), out = new THREE.Matrix4();
 const q = new THREE.Quaternion(), eul = new THREE.Euler(), v3 = new THREE.Vector3(), one = new THREE.Vector3(1,1,1);
+
 function put(mesh, i, s, lx, ly, lz, rx=0) {
   base.compose(v3.set(s.x, s.y, s.z), q.setFromEuler(eul.set(0, s.yaw, 0)), one);
   local.compose(v3.set(lx, ly, lz), q.setFromEuler(eul.set(rx, 0, 0)), one);
   out.multiplyMatrices(base, local); mesh.setMatrixAt(i, out);
 }
-let ai = 0, ri = 0;
-std.forEach((s, i) => {
-  s.k = i;
-  put(I.cushion, i, s, 0, 0.47, -0.04, -0.04);
-  put(I.back, i, s, 0, 0.92, 0.27, 0.2);
-  put(I.head, i, s, 0, 1.33, 0.36, 0.2);
-  put(I.arm, ai, s, -PITCH/2, 0.66, 0.02); put(I.post, ai, s, -PITCH/2, 0.3, 0.05); ai++;
-  const blk = s.row.blocks[s.block];
-  if (s.bi === blk.length - 1) { put(I.arm, ai, s, PITCH/2, 0.66, 0.02); put(I.post, ai, s, PITCH/2, 0.3, 0.05); ai++; }
-});
-I.arm.count = I.post.count = ai;
-rec.forEach((s, i) => {
-  s.k = i;
-  put(I.rCush, i, s, 0, 0.42, -0.02);
-  put(I.rBack, i, s, 0, 0.9, 0.36, 0.14);
-  put(I.rFoot, i, s, 0, 0.24, -0.36);
-  put(I.rArm, ri++, s, -REC_PITCH/2 + 0.02, 0.4, 0.04);
-  const blk = s.row.blocks[s.block];
-  if (s.bi === blk.length - 1) put(I.rArm, ri++, s, REC_PITCH/2 - 0.02, 0.4, 0.04);
-});
-I.rArm.count = ri;
 
 const COL = {
   classic: new THREE.Color(0x2b2a2e), prime: new THREE.Color(0x353338), recliner: new THREE.Color(0x3a1d22),
   sel: new THREE.Color(0x23905f), hov: new THREE.Color(0x8c8a95), taken: null,
 };
+
 function paintSeats() {
+  if (!I) return;
   const hoverSet = new Set((state.hoverGroup || []).map(s => s.id));
   const selSet = new Set(state.sel);
   const c = new THREE.Color();
   seats.forEach(s => {
-    c.copy(COL[s.cat]);
+    c.copy(COL[s.cat] || COL.classic);
     if (selSet.has(s.id)) c.copy(COL.sel);
     else if (hoverSet.has(s.id)) c.setRGB(1.3, 1.35, 1.3); // soft lift, reads clearly from the overview
     const parts = s.rec ? [I.rCush, I.rBack, I.rFoot] : [I.cushion, I.back, I.head];
-    parts.forEach(m => m.setColorAt(s.k, c));
+    parts.forEach(m => m && m.setColorAt(s.k, c));
   });
-  [I.cushion, I.back, I.head, I.rCush, I.rBack, I.rFoot].forEach(m => m.instanceColor && (m.instanceColor.needsUpdate = true));
+  [I.cushion, I.back, I.head, I.rCush, I.rBack, I.rFoot].forEach(m => m && m.instanceColor && (m.instanceColor.needsUpdate = true));
 }
-paintSeats();
 
-/* ---------- audience silhouettes in sold seats ---------- */
-{
-  const torso = new RoundedBoxGeometry(0.42, 0.55, 0.26, 3, 0.12);
-  const headG = new THREE.SphereGeometry(0.11, 16, 12);
-  const pm = new THREE.MeshStandardMaterial({ color:0x0d0d10, roughness:0.85 });
-  const sold = seats.filter(s => s.taken && rnd() < 0.75);
-  const tI = inst(torso, pm, sold.length), hI = inst(headG, pm, sold.length);
-  sold.forEach((s, i) => {
-    const lean = (rnd() - 0.5) * 0.12, sh = 0.94 + rnd() * 0.14;
-    const off = s.rec ? 0.05 : 0;
-    base.compose(v3.set(s.x, s.y, s.z), q.setFromEuler(eul.set(0, s.yaw + lean, 0)), one);
-    local.compose(v3.set(0, 0.84*sh + off, 0.12), q.setFromEuler(eul.set(0.1, 0, lean)), v3.clone().set(1, sh, 1));
-    out.multiplyMatrices(base, local); tI.setMatrixAt(i, out);
-    local.compose(v3.set(lean*0.4, 1.26*sh + off, 0.08), q.identity(), one);
-    out.multiplyMatrices(base, local); hI.setMatrixAt(i, out);
+function disposeHall() {
+  if (!hallRoot) return;
+  scene.remove(hallRoot);
+  hallRoot.traverse(o => {
+    if (o.isInstancedMesh && typeof o.dispose === 'function') {
+      try { o.dispose(); } catch { /* noop */ }
+    }
   });
+  hallGeos.forEach(g => { try { g.dispose(); } catch { /* noop */ } });
+  hallGeos.clear();
+  hallMats.forEach(m => { try { m.dispose(); } catch { /* noop */ } });
+  hallMats.length = 0;
+  hallRoot = null; I = null;
+}
+
+function buildHall() {
+  disposeHall();
+  hallRoot = new THREE.Group();
+  hallRoot.name = 'booking-hall';
+  scene.add(hallRoot);
+  hallGeos = new Set();
+  hallMats = [];
+
+  const lastRow = rows[rows.length - 1];
+  ROOM.back = lastRow.z + 2.6;
+  const add = (geo, mat, x, y, z, opts={}) => {
+    hallGeos.add(geo);
+    const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z);
+    if (opts.ry) m.rotation.y = opts.ry; if (opts.rx) m.rotation.x = opts.rx;
+    m.receiveShadow = opts.recv !== false; m.castShadow = !!opts.cast;
+    hallRoot.add(m); return m;
+  };
+  const addLight = l => { hallRoot.add(l); return l; };
+
+  // floor / ceiling / front & back walls
+  add(new THREE.PlaneGeometry(ROOM.w, ROOM.back + 2), M.carpet, 0, 0, ROOM.back/2 - 1, { rx:-Math.PI/2 });
+  add(new THREE.PlaneGeometry(ROOM.w, ROOM.back + 2), M.ceil, 0, ROOM.h, ROOM.back/2 - 1, { rx:Math.PI/2 });
+  add(new THREE.PlaneGeometry(ROOM.w, ROOM.h), M.mask, 0, ROOM.h/2, -0.6);
+  add(new THREE.PlaneGeometry(ROOM.w, ROOM.h), M.wall, 0, ROOM.h/2, ROOM.back, { ry:Math.PI });
+  // side walls with acoustic panels and LED strips
+  const panelGeo = new THREE.BoxGeometry(0.08, 1, 1);
+  const stripGeo = new THREE.BoxGeometry(0.035, 1, 0.035);
+  for (const side of [-1, 1]) {
+    const x = side * ROOM.w/2;
+    add(new THREE.PlaneGeometry(ROOM.back + 1, ROOM.h), M.wall, x, ROOM.h/2, ROOM.back/2 - 0.5, { ry: -side*Math.PI/2 });
+    for (let z = 0.4; z < ROOM.back - 0.4; z += 1.25) {
+      const p = add(panelGeo, M.wallPanel, x - side*0.05, 0, z + 0.6);
+      p.scale.set(1, ROOM.h - 1.2, 1.15); p.position.y = ROOM.h/2 + 0.2;
+    }
+    // vertical LED strips (front section, taper as in the reference)
+    for (let i = 0; i < 9; i++) {
+      const z = 0.9 + i * 0.95;
+      const top = ROOM.h - 0.5 - i * 0.28;
+      const bottom = 0.15 + Math.max(0, i - 4) * 0.25;
+      const s = add(stripGeo, M.led, x - side*0.12, (top + bottom)/2, z, { recv:false });
+      s.scale.y = top - bottom;
+    }
+    // warm wash from strips
+    const wash = new THREE.RectAreaLight(0xffcf9a, 0.25, 8.6, ROOM.h - 1);
+    wash.position.set(x - side*0.15, ROOM.h/2, 4.7);
+    wash.lookAt(0, ROOM.h/2, 4.7);
+    addLight(wash);
+    // exit sign near back
+    add(new THREE.BoxGeometry(0.04, 0.18, 0.5), M.exit, x - side*0.1, 2.8, ROOM.back - 1.2, { recv:false });
+  }
+
+  // stage under screen
+  const STAGE_D = 2.6;
+  add(new THREE.BoxGeometry(ROOM.w - 0.4, 0.75, STAGE_D), M.stage, 0, 0.375, -0.6 + STAGE_D/2, { cast:false });
+  add(new THREE.BoxGeometry(ROOM.w - 0.4, 0.02, 0.02), M.step, 0, 0.74, -0.6 + STAGE_D, { recv:false });
+
+  // ceiling downlights
+  const discG = new THREE.CylinderGeometry(0.07, 0.07, 0.02, 48);
+  const ringG = new THREE.TorusGeometry(0.1, 0.015, 12, 48);
+  for (const z of [3.2, 7.5, 11.5, 15.5]) for (const x of [-4.8, -1.6, 1.6, 4.8]) {
+    if (z === 3.2 && Math.abs(x) < 2) continue;
+    add(discG, M.down, x, ROOM.h - 0.01, z, { recv:false });
+    add(ringG, M.metal, x, ROOM.h - 0.02, z, { rx:Math.PI/2, recv:false });
+  }
+  // a few real spotlights (dimmed, "show mode")
+  [[-4.8,7.5],[4.8,7.5],[-1.6,11.5],[1.6,11.5],[-4.8,15.5],[4.8,15.5]].forEach(([x,z]) => {
+    const s = new THREE.SpotLight(0xffe6c4, 3, 0, 0.42, 0.9, 2);
+    s.position.set(x, ROOM.h - 0.05, z);
+    s.target.position.set(x, 0, z + 0.3);
+    s.castShadow = false;
+    s.shadow.mapSize.set(1024, 1024); s.shadow.bias = -0.0004; s.shadow.radius = 4;
+    addLight(s); addLight(s.target);
+  });
+  addLight(new THREE.HemisphereLight(0x1a1a24, 0x080806, 0.06));
+
+  /* ---------- risers & aisle lights ---------- */
+  rows.forEach((row, r) => {
+    if (row.y > 0) {
+      const g = new THREE.BoxGeometry(ROOM.w - 0.02, row.y, (r === rows.length-1 ? ROOM.back - row.z + row.depth/2 : row.depth) + 0.02);
+      const zc = r === rows.length-1 ? (row.z - row.depth/2 + ROOM.back)/2 : row.z;
+      add(g, M.riser, 0, row.y/2, zc);
+      // top carpet
+      add(new THREE.PlaneGeometry(ROOM.w - 0.02, g.parameters.depth), M.carpet, 0, row.y + 0.002, zc, { rx:-Math.PI/2 });
+    }
+    // step lights at each aisle on riser front edge
+    const xs = [];
+    for (let b = 0; b < row.blocks.length - 1; b++) {
+      const a = row.blocks[b][row.blocks[b].length-1], c = row.blocks[b+1][0];
+      xs.push((a.x + c.x)/2);
+    }
+    xs.forEach(x => {
+      if (row.y > 0) add(new THREE.BoxGeometry(0.6, 0.02, 0.02), M.step, x, row.y - 0.05, row.z - row.depth/2 - 0.005, { recv:false });
+    });
+  });
+
+  /* ---------- seats (instanced, rebuilt for the current model) ---------- */
+  const std = seats.filter(s => !s.rec), rec = seats.filter(s => s.rec);
+  const blockCount = Math.max(1, ...rows.map(r => r.blocks.length));
+  const armCap = seats.length + rows.length * blockCount + 4;
+  function inst(geo, mat, n, cast=true) {
+    const m = new THREE.InstancedMesh(geo, mat, Math.max(0, n));
+    m.castShadow = cast; m.receiveShadow = true;
+    hallRoot.add(m); return m;
+  }
+  I = {
+    cushion: inst(seatParts.cushion, M.seat, std.length),
+    back:    inst(seatParts.back, M.seat, std.length),
+    head:    inst(seatParts.head, M.seat, std.length),
+    arm:     inst(seatParts.arm, M.arm, armCap),
+    post:    inst(seatParts.post, M.metal, armCap),
+    rCush:   inst(seatParts.recCush, M.seat, rec.length),
+    rBack:   inst(seatParts.recBack, M.seat, rec.length),
+    rFoot:   inst(seatParts.recFoot, M.seat, rec.length),
+    rArm:    inst(seatParts.recArm, M.arm, armCap),
+  };
+  let ai = 0, ri = 0;
+  std.forEach((s, i) => {
+    s.k = i;
+    put(I.cushion, i, s, 0, 0.47, -0.04, -0.04);
+    put(I.back, i, s, 0, 0.92, 0.27, 0.2);
+    put(I.head, i, s, 0, 1.33, 0.36, 0.2);
+    put(I.arm, ai, s, -PITCH/2, 0.66, 0.02); put(I.post, ai, s, -PITCH/2, 0.3, 0.05); ai++;
+    const blk = s.row.blocks[s.block];
+    if (s.bi === blk.length - 1) { put(I.arm, ai, s, PITCH/2, 0.66, 0.02); put(I.post, ai, s, PITCH/2, 0.3, 0.05); ai++; }
+  });
+  I.arm.count = I.post.count = ai;
+  rec.forEach((s, i) => {
+    s.k = i;
+    put(I.rCush, i, s, 0, 0.42, -0.02);
+    put(I.rBack, i, s, 0, 0.9, 0.36, 0.14);
+    put(I.rFoot, i, s, 0, 0.24, -0.36);
+    put(I.rArm, ri++, s, -REC_PITCH/2 + 0.02, 0.4, 0.04);
+    const blk = s.row.blocks[s.block];
+    if (s.bi === blk.length - 1) put(I.rArm, ri++, s, REC_PITCH/2 - 0.02, 0.4, 0.04);
+  });
+  I.rArm.count = ri;
+
+  paintSeats();
+
+  /* ---------- audience silhouettes in sold seats ---------- */
+  const sold = seats.filter(s => s.taken && rnd() < 0.75);
+  if (sold.length) {
+    const torso = new RoundedBoxGeometry(0.42, 0.55, 0.26, 3, 0.12);
+    const headG = new THREE.SphereGeometry(0.11, 16, 12);
+    const pm = new THREE.MeshStandardMaterial({ color:0x0d0d10, roughness:0.85 });
+    hallGeos.add(torso); hallGeos.add(headG); hallMats.push(pm);
+    const tI = inst(torso, pm, sold.length), hI = inst(headG, pm, sold.length);
+    sold.forEach((s, i) => {
+      const lean = (rnd() - 0.5) * 0.12, sh = 0.94 + rnd() * 0.14;
+      const off = s.rec ? 0.05 : 0;
+      base.compose(v3.set(s.x, s.y, s.z), q.setFromEuler(eul.set(0, s.yaw + lean, 0)), one);
+      local.compose(v3.set(0, 0.84*sh + off, 0.12), q.setFromEuler(eul.set(0.1, 0, lean)), v3.clone().set(1, sh, 1));
+      out.multiplyMatrices(base, local); tI.setMatrixAt(i, out);
+      local.compose(v3.set(lean*0.4, 1.26*sh + off, 0.08), q.identity(), one);
+      out.multiplyMatrices(base, local); hI.setMatrixAt(i, out);
+    });
+  }
+}
+
+// Rebuild the whole hall for the active model and clear every piece of
+// per-show camera transition state. The caller (seatMap) then calls
+// setView() with the new recommendation / overview.
+export function rebuildHall() {
+  buildHall();
+  viewSeat = null;
+  tw.t = 1;                       // cancel any flight from the previous show
+  cam.tYaw = cam.tPitch = cam.yaw = cam.pitch = 0;
+  cam.ff = undefined;
+  layoutOffset();
 }
 
 /* ---------- post-processing ---------- */
@@ -361,7 +424,6 @@ function _setView(seatsArr) {
   }
 }
 cam.pos.set(0, 7.8, ROOM.back - 0.4); cam.look.set(0, 3, 0);
-setView(null);
 
 // drag to look
 let drag = null, idleT = 0;
@@ -399,6 +461,10 @@ function viewStats(arr) {
   return { dist, hfov, off, score };
 }
 
+/* ---------- build the initial hall from the URL-resolved model ---------- */
+buildHall();
+setView(null);
+
 /* =========================================================
    LOOP
    ========================================================= */
@@ -408,7 +474,6 @@ addEventListener('resize', () => {
 });
 const clock = new THREE.Clock();
 const lookV = new THREE.Vector3(), fwd = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3(0,1,0);
-let t0 = performance.now();
 export function renderFrame(now) {
   const dt = Math.min(clock.getDelta(), 0.05);
   const k = 1 - Math.exp(-dt * 3.2), kf = 1 - Math.exp(-dt * 6);
@@ -455,4 +520,17 @@ export function renderFrame(now) {
 }
 
 export const getViewSeat = () => viewSeat;
+export function getHallStats() {
+  return {
+    seatCount: seats.length,
+    rowCount: rows.length,
+    stdCount: seats.filter(s => !s.rec).length,
+    recCount: seats.filter(s => s.rec).length,
+    instancedMeshes: I ? Object.values(I).filter(m => m && m.isInstancedMesh).length : 0,
+    cushionCount: I?.cushion?.count ?? 0,
+    rCushCount: I?.rCush?.count ?? 0,
+    hallRoots: scene.children.filter(o => o.name === 'booking-hall').length,
+    roomBack: ROOM.back,
+  };
+}
 export { SCR, ROOM, screenCanvas, sctx, screenTex, screenLight, paintSeats, cam, setView, layoutOffset, viewStats, eyeOf };

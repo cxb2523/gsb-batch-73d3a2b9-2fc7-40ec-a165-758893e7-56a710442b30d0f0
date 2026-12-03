@@ -1,6 +1,6 @@
 import './shows.css';
 import { MOVIE, CINEMAS, FORMATS, LANGUAGES, PERIODS, TODAY, OPEN, DEFAULT_DATE, FEATURED,
-         showsFor, fmtTime, fmt, periodOf, bestSeats, freeCount, roomLabel } from './data.js';
+         showsFor, fmtTime, fmt, periodOf, bestSeats, freeCount, roomLabel, refreshPersistedSold } from './data.js';
 
 const $ = id => document.getElementById(id);
 const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -224,6 +224,11 @@ function render() {
   renderStats(); renderPickers(); renderSide(); renderDropdowns(); renderList();
 }
 render();
+
+// When the browser restores this page from the back/forward cache after a
+// booking on index.html, re-read the per-show sold store (localStorage) and
+// rebuild the list so seats bought on the seat page show as sold immediately.
+addEventListener('pageshow', e => { if (e.persisted) { refreshPersistedSold(); render(); } });
 
 /* ---------- events ---------- */
 const save = () => localStorage.setItem(favKey, JSON.stringify([...state.fav]));

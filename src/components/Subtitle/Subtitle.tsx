@@ -56,9 +56,24 @@ const Subtitle = () => {
   const { moderateScale } = useTextScaling();
   const { videoEl } = useVideo();
   const { isInteracting } = useInteract();
-  const [currentText, setCurrentText] = useState<string>('');
-  const [subtitleText, setSubtitleText] = useState<string>('');
+  // Both states are tagged with the language they belong to. Rendering only
+  // uses them when the tags match the currently selected language, so the
+  // previous language's text can never leak into the new one, not even for a
+  // single frame before the effect that clears it runs.
+  const [loadedSubtitle, setLoadedSubtitle] = useState<{
+    lang: string | null;
+    text: string;
+  }>({ lang: null, text: '' });
+  const [currentText, setCurrentText] = useState<{
+    lang: string | null;
+    text: string;
+  }>({ lang: null, text: '' });
   const [isLoading, setIsLoading] = useState(false);
+  // Identifies the subtitle request that owns the loaded text. Each language
+  // change gets a new id; an older response is discarded.
+  const requestIdRef = React.useRef(0);
+
+  const currentLang = state.currentSubtitle ?? null;
 
   const subtitle = useMemo(
     () => state.subtitles?.find((sub) => sub.lang === state.currentSubtitle),
@@ -66,28 +81,64 @@ const Subtitle = () => {
   );
 
   useEffect(() => {
-    if (!subtitle?.file) return;
+    // Clear the previous language right away; the tagged checks above already
+    // stop it from rendering, this just releases the memory.
+    setCurrentText({ lang: null, text: '' });
+    setLoadedSubtitle({ lang: null, text: '' });
+
+    if (!subtitle?.file) {
+      setIsLoading(false);
+
+      return;
+    }
+
+    const requestId = ++requestIdRef.current;
+    const requestLang = subtitle.lang;
+    let cancelled = false;
 
     const getSubtitle = async () => {
       setIsLoading(true);
 
-      const text = await requestSubtitle(subtitle.file);
+      let text: string | null = null;
+
+      try {
+        text = await requestSubtitle(subtitle.file);
+      } catch (_error) {
+        text = null;
+      }
+
+      // The user switched to another language (or the component unmounted)
+      // while this request was in flight: drop the stale response instead of
+      // overwriting the current language.
+      if (cancelled || requestId !== requestIdRef.current) return;
 
       setIsLoading(false);
 
       if (!text) return;
 
-      setSubtitleText(text);
+      setLoadedSubtitle({ lang: requestLang, text });
     };
 
     getSubtitle();
+
+    return () => {
+      cancelled = true;
+    };
   }, [subtitle]);
 
+  const activeSubtitleText =
+    loadedSubtitle.lang === currentLang ? loadedSubtitle.text : '';
+
   useEffect(() => {
-    if (!subtitleText) return;
+    if (!activeSubtitleText) {
+      setCurrentText({ lang: currentLang, text: '' });
+
+      return;
+    }
+
     if (!videoEl) return;
 
-    const { entries = [] } = parse(subtitleText);
+    const { entries = [] } = parse(activeSubtitleText);
 
     const handleSubtitle = () => {
       const currentTime = videoEl.currentTime * 1000;
@@ -95,8 +146,12 @@ const Subtitle = () => {
         (entry) => entry.from <= currentTime && entry.to >= currentTime
       );
 
-      setCurrentText(currentEntry?.text || '');
+      setCurrentText({ lang: currentLang, text: currentEntry?.text || '' });
     };
+
+    // Show the text for the current position right away instead of waiting
+    // for the next `timeupdate`.
+    handleSubtitle();
 
     videoEl.addEventListener('timeupdate', handleSubtitle);
 
@@ -104,7 +159,9 @@ const Subtitle = () => {
       videoEl.removeEventListener('timeupdate', handleSubtitle);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subtitleText]);
+  }, [activeSubtitleText, videoEl, currentLang]);
+
+  const visibleText = currentText.lang === currentLang ? currentText.text : '';
 
   const fontSize = useMemo(() => {
     return moderateScale(subtitleSettings.fontSize * BASE_FONT_SIZE);
@@ -121,7 +178,7 @@ const Subtitle = () => {
     return fontSize * LINE_HEIHT_RATIO;
   }, [fontSize]);
 
-  if (isLoading || !subtitle?.file || !currentText || state.isSubtitleDisabled)
+  if (isLoading || !subtitle?.file || !visibleText || state.isSubtitleDisabled)
     return null;
 
   return (
@@ -145,7 +202,7 @@ const Subtitle = () => {
           textShadow: textStyles[subtitleSettings.textStyle],
         }}
         dangerouslySetInnerHTML={{
-          __html: currentText,
+          __html: visibleText,
         }}
       ></p>
     </div>

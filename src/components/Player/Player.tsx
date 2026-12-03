@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { useVideo } from '../../contexts/VideoContext';
 import { useVideoState } from '../../contexts/VideoStateContext';
 import { Source } from '../../types';
 import { parseNumberFromString } from '../../utils';
@@ -6,6 +7,7 @@ import styles from './Player.module.css';
 import Hls from '../../types/hls.js';
 import DashJS from '../../types/dashjs';
 import loadScript from '../../utils/load-script';
+import { SourceSwitchController } from '../../utils/source-switch';
 import { isYouTubeSource, isVimeoSource } from '../../utils/embed-utils';
 import { YouTubePlayer } from '../YouTubePlayer/YouTubePlayer';
 import { VimeoPlayer } from '../VimeoPlayer/VimeoPlayer';
@@ -44,7 +46,7 @@ const shouldPlayHls = (source: Source) =>
 const shouldPlayDash = (source: Source) =>
   source.file.includes('mpd') || source.type === 'dash';
 
-const noop = () => { };
+const noop = () => {};
 
 const playIconOverlayStyles: React.CSSProperties = {
   position: 'absolute',
@@ -100,8 +102,27 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
     const hls = React.useRef<Hls | null>(null);
     const dashjs = React.useRef<DashJS.MediaPlayerClass | null>(null);
     const { state, setState } = useVideoState();
+    const { setVideoState } = useVideo();
     const [isPaused, setIsPaused] = React.useState(!autoPlay);
     const playIconRef = React.useRef<HTMLDivElement>(null);
+    // The file that is currently loaded into the video element. Used to avoid
+    // re-initialising a source that is already playing.
+    const activeSourceFileRef = React.useRef<string | null>(null);
+
+    const sourceSwitch = React.useMemo(
+      () =>
+        new SourceSwitchController({
+          onSettled: () => setVideoState({ seeking: false }),
+        }),
+      [setVideoState]
+    );
+
+    React.useEffect(() => {
+      return () => {
+        // Don't settle here: the provider is unmounting too.
+        sourceSwitch.cancel({ settle: false });
+      };
+    }, [sourceSwitch]);
 
     const DASH_SCRIPT_URL = React.useMemo(
       () => getDashScriptUrl(dashVersion),
@@ -142,7 +163,7 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
     }, [sources]);
 
     const initPlayer = React.useCallback(
-      async (source: Source) => {
+      async (source: Source, preservePlayback = false) => {
         async function _initHlsPlayer() {
           const HlsSDK = await loadScript<typeof Hls>(
             HLS_SCRIPT_URL,
@@ -238,6 +259,10 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
               console.log('ERROR:', event, data);
 
               if (data.fatal) {
+                // A switch that can never finish must not leave the UI stuck
+                // in a seeking state. HLS will try to recover below.
+                sourceSwitch.cancel();
+
                 switch (data.type) {
                   case Hls.ErrorTypes.NETWORK_ERROR:
                     _hls.startLoad();
@@ -323,12 +348,27 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
 
         onInit?.(innerRef.current);
 
+        if (preservePlayback) {
+          // Arm the restore listeners before the old source is torn down: the
+          // new source will fire its own `canplay` only after this point.
+          sourceSwitch.begin(innerRef.current);
+        } else {
+          // A brand new source selection (e.g. `sources` was replaced) makes
+          // any restore left over from an earlier switch obsolete. On the
+          // initial mount there is nothing pending, so this is a no-op.
+          sourceSwitch.cancel();
+        }
+
+        activeSourceFileRef.current = source.file;
+
         if (hls.current) {
           hls.current.destroy();
+          hls.current = null;
         }
 
         if (dashjs.current) {
           dashjs.current.reset();
+          dashjs.current = null;
         }
 
         if (shouldPlayHls(source)) {
@@ -336,10 +376,10 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
         } else if (shouldPlayDash(source)) {
           _initDashPlayer();
         } else {
-          if (innerRef.current.src) {
-            innerRef.current.pause();
-          }
-
+          // `initPlayer` deliberately does not pause here: the controller
+          // remembers the pre-switch paused state, and pausing while the
+          // snapshot is taken would make every switch look intentionally
+          // paused. Loading a new `src` pauses the element implicitly anyway.
           innerRef.current.src = source.file;
 
           innerRef.current.load();
@@ -431,28 +471,27 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
         return;
       }
 
-      const beforeChangeTime = videoRef.currentTime;
-
       const qualitySource = sources.find(
         (source) => source.label === state.currentQuality
       );
 
       if (!qualitySource) return;
 
-      initPlayer(qualitySource);
+      // The requested file is already the one loaded into the video element
+      // (e.g. the initial quality resolution points at `sources[0]`). Reloading
+      // it would restart the video and drop the current position.
+      if (
+        activeSourceFileRef.current !== null &&
+        activeSourceFileRef.current === qualitySource.file
+      ) {
+        return;
+      }
 
-      const handleQualityChange = () => {
-        videoRef.currentTime = beforeChangeTime;
-        videoRef.play();
-      };
-
-      videoRef.addEventListener('canplay', handleQualityChange, {
-        once: true,
-      });
-
-      return () => {
-        videoRef.removeEventListener('canplay', handleQualityChange);
-      };
+      // `initPlayer` snapshots the position/paused state and arms the
+      // one-shot `canplay` restore for this switch. A newer switch invalidates
+      // this one, so its listener can never write a stale time into the new
+      // source.
+      initPlayer(qualitySource, true);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [state?.currentQuality]);
 
@@ -474,7 +513,6 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
       hls.current.audioTrack = currentAudioTrack;
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [state?.currentAudio]);
-
 
     React.useEffect(() => {
       const videoRef = innerRef.current;
@@ -559,7 +597,7 @@ const Player = React.forwardRef<HTMLVideoElement, PlayerProps>(
               strokeLinejoin="round"
               className="lucide lucide-play-icon lucide-play"
             >
-              <polygon points="6 3 20 12 6 21 6 3"/>
+              <polygon points="6 3 20 12 6 21 6 3" />
             </svg>
           </div>
         </div>

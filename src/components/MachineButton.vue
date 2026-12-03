@@ -15,6 +15,10 @@ import Color from 'color'
 
 export default {
   name: 'Machinebutton',
+  // Declaring the emitted event keeps the parent's @click listener off the
+  // fallthrough attrs (otherwise it would also be attached as a native click
+  // on the root span and the action would run twice).
+  emits: ['click'],
   props: ['pressed', 'color'],
   data () {
     return {

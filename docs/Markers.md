@@ -18,8 +18,9 @@ const markers = new Markers(timeline.api);
 |----------|------|-------------|------------|
 | `api` | `CanvasApi` | API instance for timeline manipulation | protected |
 | `_sortedMarkers` | `TimelineMarker[]` | Array of markers sorted by time | protected |
-| `_collapsedMarkers` | `TimelineMarker[]` | Array of collapsed/grouped markers | protected |
-| `index` | `RBush` | Spatial index for efficient marker queries | protected |
+| `_collapsedMarkers` | `TimelineMarker[]` | Markers actually rendered for the last render pass (collapsed groups replace their originals) | protected |
+| `_collapsedGroups` | `Map<TimelineMarker, TimelineMarker[]>` | Group markers mapped to the original markers they represent | protected |
+| `index` | `RBush` | Spatial index rebuilt from the rendered markers for efficient queries | protected |
 | `lastRenderedLabelPosition` | `{ top: number, bottom: number }` | Tracks last rendered label positions to prevent overlapping | protected |
 | `textWidthCache` | `Map<string, LabelSize>` | Cache for label text dimensions | private |
 | `_selectedMarkers` | `Set<number>` | Set of selected marker times | private |
@@ -42,6 +43,8 @@ const markers = new Markers(timeline.api);
 ### `setMarkers(markers: TimelineMarker[])`
 
 Updates markers data and triggers re-render.
+
+Selection and hover state refer to markers by time. After data replacement, only times that still exist in the new data set are kept; selection or hover referencing a removed marker is cleared so it can never point at a marker that does not exist.
 
 ```typescript
 // Update markers with new data
@@ -215,6 +218,16 @@ timeline.on('on-group-marker-click', (event) => {
   });
 });
 ```
+
+#### Selection Across Group Changes
+
+Selection and hover always follow the markers that are currently rendered:
+
+- Clicking a group selects it and zooms to its members.
+- When the zoom dissolves the group and the original markers are rendered individually, the selection migrates from the group time onto those original markers. It never keeps a group time that no longer exists on the canvas.
+- When originals become part of a group (for example, after zooming out), their selection migrates onto the group marker.
+- `on-marker-select-change` reports the currently rendered selected markers after the interaction, so the event matches the highlighted markers.
+- The hit-test index is rebuilt from exactly the markers that are rendered, so a click cannot resolve to a marker that is not visible.
 
 #### Example: Custom Group Zoom Behavior
 

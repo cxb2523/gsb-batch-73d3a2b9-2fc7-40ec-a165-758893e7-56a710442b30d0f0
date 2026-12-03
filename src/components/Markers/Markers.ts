@@ -13,6 +13,13 @@ import RBush, { BBox } from "rbush";
 
 const MAX_INDEX_TREE_WIDTH = 16;
 
+type CollapsedMarkers<TMarker extends TimelineMarker> = {
+  /** Markers that are actually rendered for the current viewport. */
+  markers: TMarker[];
+  /** Group markers mapped to the original markers they represent. */
+  groups: Map<TMarker, TMarker[]>;
+};
+
 /**
  * Handles rendering timeline markers on the canvas
  * Implements BaseComponentInterface for a consistent component structure
@@ -25,7 +32,10 @@ export class Markers<
 {
   protected api: CanvasApi<TEvent, TMarker, TSection>;
   protected _sortedMarkers: TMarker[] = [];
-  protected _collapsedMarkers: TMarker[] = []; // Store collapsed markers separately
+  /** Markers that were actually rendered for the last render pass. */
+  protected _collapsedMarkers: TMarker[] = [];
+  /** Group markers mapped to the original markers they were collapsed from. */
+  protected _collapsedGroups = new Map<TMarker, TMarker[]>();
   protected index = new RBush<BBox & { marker: TMarker }>(MAX_INDEX_TREE_WIDTH);
   // Tracks last rendered label positions to prevent overlapping
   protected lastRenderedLabelPosition = { top: Infinity, bottom: Infinity };
@@ -45,7 +55,19 @@ export class Markers<
   public setMarkers(markers: TMarker[]) {
     // Sort markers by time for efficient rendering
     this._sortedMarkers = markers.slice().sort((a, b) => a.time - b.time);
-    this._collapsedMarkers = []; // Reset collapsed markers
+    this._collapsedMarkers = [];
+    this._collapsedGroups = new Map();
+
+    // Selection and hover state refer to markers by time. Drop stale times so
+    // they cannot point at markers that no longer exist in the new data set.
+    const times = new Set(this._sortedMarkers.map((marker) => marker.time));
+    this._selectedMarkers = new Set(
+      [...this._selectedMarkers].filter((time) => times.has(time)),
+    );
+    if (this.hoveredMarker !== undefined && !times.has(this.hoveredMarker)) {
+      this.hoveredMarker = undefined;
+    }
+
     this.rebuildIndex();
     this.render();
   }
@@ -105,13 +127,19 @@ export class Markers<
       }
     }
 
-    const collapsedMarkers = this.collapseCloseSimilarMarkers(visibleMarkers);
+    const collapsed = this.collapseCloseSimilarMarkers(visibleMarkers);
+    const previousGroups = this._collapsedGroups;
 
-    // Store collapsed markers for later use
-    this._collapsedMarkers = collapsedMarkers;
+    // The rendered markers are the single source of truth for selection,
+    // hover, and hit testing. Migrate any state recorded against markers that
+    // are no longer rendered (for example, a group time after it dissolves).
+    this._collapsedMarkers = collapsed.markers;
+    this._collapsedGroups = collapsed.groups;
+    this.reconcileMarkerState(previousGroups, collapsed);
 
-    // Rebuild index with both original and collapsed markers
-    this.rebuildIndexWithCollapsedMarkers();
+    // Rebuild the index from the same markers that are rendered so a hit can
+    // never resolve to a marker that is not visible on the canvas.
+    this.rebuildIndex();
 
     // Render in z-index order: normal -> selected -> hovered (last = on top)
     const renderMarker = (
@@ -136,8 +164,8 @@ export class Markers<
     };
 
     // First pass: render normal markers (neither selected nor hovered)
-    for (let i = collapsedMarkers.length - 1; i >= 0; i -= 1) {
-      const marker = collapsedMarkers[i];
+    for (let i = collapsed.markers.length - 1; i >= 0; i -= 1) {
+      const marker = collapsed.markers[i];
       if (
         !this.isSelectedMarker(marker.time) &&
         !this.isHoveredMarker(marker.time)
@@ -147,8 +175,8 @@ export class Markers<
     }
 
     // Second pass: render selected markers (on top of normal)
-    for (let i = collapsedMarkers.length - 1; i >= 0; i -= 1) {
-      const marker = collapsedMarkers[i];
+    for (let i = collapsed.markers.length - 1; i >= 0; i -= 1) {
+      const marker = collapsed.markers[i];
       if (
         this.isSelectedMarker(marker.time) &&
         !this.isHoveredMarker(marker.time)
@@ -158,8 +186,8 @@ export class Markers<
     }
 
     // Third pass: render hovered markers (on top of all)
-    for (let i = collapsedMarkers.length - 1; i >= 0; i -= 1) {
-      const marker = collapsedMarkers[i];
+    for (let i = collapsed.markers.length - 1; i >= 0; i -= 1) {
+      const marker = collapsed.markers[i];
       if (this.isHoveredMarker(marker.time)) {
         renderMarker(marker, false, true);
       }
@@ -174,8 +202,12 @@ export class Markers<
     );
   }
 
+  /**
+   * Rebuilds the hit-test index from the markers that were actually rendered.
+   * Group markers are indexed by their collapsed (average) time.
+   */
   public rebuildIndex(): void {
-    const boxes = this._sortedMarkers.map(
+    const boxes = this._collapsedMarkers.map(
       (marker): BBox & { marker: TMarker } => {
         const minX = marker.time;
         const maxX = marker.time;
@@ -186,6 +218,96 @@ export class Markers<
     );
     this.index.clear();
     this.index.load(boxes);
+  }
+
+  /**
+   * Migrates selection and hover state from markers that disappeared between
+   * two render passes onto the markers that replaced them.
+   *
+   * Selection recorded for a dissolved group moves onto every original marker
+   * of that group; conversely, an original marker that becomes part of a group
+   * moves its selection onto the group. State that does not correspond to any
+   * data marker is dropped, so it never references a marker that cannot exist.
+   */
+  protected reconcileMarkerState(
+    previousGroups: Map<TMarker, TMarker[]>,
+    next: CollapsedMarkers<TMarker>,
+  ): void {
+    const dataTimes = new Set(this._sortedMarkers.map((marker) => marker.time));
+
+    // Markers rendered in the next pass, keyed by the time they are drawn at.
+    const renderedByTime = new Map<number, TMarker>();
+    // Original marker time -> the marker currently representing it on screen
+    // (itself when rendered individually, or the group it belongs to).
+    const representativeByOriginalTime = new Map<number, TMarker>();
+
+    for (const marker of next.markers) {
+      renderedByTime.set(marker.time, marker);
+      if (!marker.group) {
+        representativeByOriginalTime.set(marker.time, marker);
+      }
+    }
+    for (const [group, sources] of next.groups) {
+      for (const source of sources) {
+        representativeByOriginalTime.set(source.time, group);
+      }
+    }
+
+    const previousGroupsByTime = new Map<number, TMarker[]>();
+    for (const [group, sources] of previousGroups) {
+      previousGroupsByTime.set(group.time, sources);
+    }
+
+    // Maps a state time recorded against the previous render onto the markers
+    // that represent it now. `keepOutsideViewport` retains real data markers
+    // that are currently outside the viewport (relevant for selection, which
+    // must survive panning; not for hover, which is inherently on-canvas).
+    const resolve = (time: number, keepOutsideViewport: boolean): TMarker[] => {
+      const sources = previousGroupsByTime.get(time);
+
+      if (sources) {
+        // The group from the previous render dissolved. Selection follows its
+        // originals; hover is not meaningful once the group is gone.
+        if (!keepOutsideViewport) return [];
+
+        const representatives: TMarker[] = [];
+        for (const source of sources) {
+          const representative = representativeByOriginalTime.get(source.time);
+          if (representative) {
+            representatives.push(representative);
+          } else if (dataTimes.has(source.time)) {
+            representatives.push(source);
+          }
+        }
+        return representatives;
+      }
+
+      const representative = representativeByOriginalTime.get(time);
+      if (representative) return [representative];
+
+      const rendered = renderedByTime.get(time);
+      if (rendered) return [rendered];
+
+      // Not rendered right now. Keep it only when it is a real data marker
+      // that is merely outside the current viewport.
+      if (keepOutsideViewport && dataTimes.has(time)) {
+        return [{ time } as TMarker];
+      }
+
+      return [];
+    };
+
+    const selectedMarkers = new Set<number>();
+    for (const time of this._selectedMarkers) {
+      for (const marker of resolve(time, true)) {
+        selectedMarkers.add(marker.time);
+      }
+    }
+    this._selectedMarkers = selectedMarkers;
+
+    if (this.hoveredMarker !== undefined) {
+      this.hoveredMarker = resolve(this.hoveredMarker, false)[0]?.time;
+    }
   }
 
   protected getLabelSize(text: string): LabelSize {
@@ -225,7 +347,13 @@ export class Markers<
     const isMarkerOnlyMode =
       markerDeselectionMode === MarkerDeselectionMode.ON_MARKER_CLICK_ONLY;
 
-    const emitAndRender = (markers: TMarker[]) => {
+    // Report the markers that are selected and rendered, so the event always
+    // describes what the user sees. After a group zoom the group has dissolved,
+    // so the reported markers are the originals the selection migrated onto.
+    const emitAndRender = () => {
+      const markers = this._collapsedMarkers.filter((marker) =>
+        this._selectedMarkers.has(marker.time),
+      );
       this.api.emit("on-marker-select-change", {
         markers,
         time: this.api.positionToTime(event.offsetX),
@@ -242,7 +370,7 @@ export class Markers<
 
       // In ON_MARKER_CLICK_ONLY mode, clicking on the already selected marker should deselect it
       this._selectedMarkers.clear();
-      emitAndRender([]);
+      emitAndRender();
       return;
     }
 
@@ -254,13 +382,13 @@ export class Markers<
         this.handleGroupMarkerClick(groupMarker);
       }
 
-      emitAndRender(candidates);
+      emitAndRender();
       return;
     }
 
     if (!isMarkerOnlyMode) {
       this._selectedMarkers.clear();
-      emitAndRender([]);
+      emitAndRender();
     }
   };
 
@@ -280,56 +408,29 @@ export class Markers<
   }
 
   /**
-   * Rebuilds the spatial index including both original and collapsed markers
-   */
-  protected rebuildIndexWithCollapsedMarkers(): void {
-    const boxes: (BBox & { marker: TMarker })[] = [];
-
-    // Add original markers
-    for (const marker of this._sortedMarkers) {
-      const minX = marker.time;
-      const maxX = marker.time;
-      const minY = 0;
-      const maxY = this.api.ctx.canvas.height;
-      boxes.push({ minX, maxX, minY, maxY, marker });
-    }
-
-    // Add collapsed markers (they might have different times due to averaging)
-    for (const marker of this._collapsedMarkers) {
-      if (marker.group) {
-        // Only add grouped markers
-        const minX = marker.time;
-        const maxX = marker.time;
-        const minY = 0;
-        const maxY = this.api.ctx.canvas.height;
-        boxes.push({ minX, maxX, minY, maxY, marker });
-      }
-    }
-
-    this.index.clear();
-    this.index.load(boxes);
-  }
-
-  /**
    * Collapses groups of similar markers that are closer than or equal to
    * `viewConfiguration.markers.collapseMinDistance` pixels in the current zoom level.
    *
    * This function groups markers that are visually close together and creates
    * a single representative marker for each group, improving readability.
    * @param markers - Array of markers to process
-   * @returns Array of collapsed markers where close groups are merged
+   * @returns The markers to render and a map from each group to its originals
    */
-  private collapseCloseSimilarMarkers(markers: TMarker[]): TMarker[] {
-    if (!markers.length) return markers;
+  private collapseCloseSimilarMarkers(
+    markers: TMarker[],
+  ): CollapsedMarkers<TMarker> {
+    const groups = new Map<TMarker, TMarker[]>();
+
+    if (!markers.length) return { markers, groups };
 
     const { markers: markersCfg } = this.api.getViewConfiguration();
 
-    if (!markersCfg.collapseEnabled) return markers;
+    if (!markersCfg.collapseEnabled) return { markers, groups };
 
     const collapseDistance = markersCfg.collapseMinDistance;
 
     // Early return if collapse distance is 0 or negative (no collapsing)
-    if (collapseDistance <= 0) return markers;
+    if (collapseDistance <= 0) return { markers, groups };
 
     // Pre-calculate positions to avoid repeated API calls
     const markersWithPositions = markers
@@ -358,6 +459,7 @@ export class Markers<
           group: true,
         };
         result.push(groupedMarker);
+        groups.set(groupedMarker, currentGroup);
       }
       currentGroup = [];
     };
@@ -384,7 +486,7 @@ export class Markers<
 
     flushCurrentGroup();
 
-    return result;
+    return { markers: result, groups };
   }
 
   /**
@@ -426,6 +528,11 @@ export class Markers<
    * @returns Array of original markers in the group
    */
   private findMarkersInGroup(groupMarker: TMarker): TMarker[] {
+    const groupMarkers = this._collapsedGroups.get(groupMarker);
+    if (groupMarkers) return groupMarkers;
+
+    // Fallback for callers holding a group marker that is not from the last
+    // render pass: resolve the group through its collapse interval.
     const { markers: markersCfg } = this.api.getViewConfiguration();
     const collapseDistance = markersCfg.collapseMinDistance;
 
@@ -434,8 +541,7 @@ export class Markers<
     const groupTime = groupMarker.time;
     const groupPosition = this.api.timeToPosition(groupTime);
 
-    const allMarkers = [...this._sortedMarkers, ...this._collapsedMarkers];
-    const foundMarkers = allMarkers.filter((marker) => {
+    return this._sortedMarkers.filter((marker) => {
       // Skip the group marker itself
       if (marker.group) return false;
 
@@ -443,8 +549,6 @@ export class Markers<
       const distance = Math.abs(markerPosition - groupPosition);
       return distance <= collapseDistance;
     });
-
-    return foundMarkers;
   }
 
   /**

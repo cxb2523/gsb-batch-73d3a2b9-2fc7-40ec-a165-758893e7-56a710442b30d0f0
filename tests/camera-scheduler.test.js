@@ -143,6 +143,73 @@ test('A skipped monochrome color pass retries without heavy worker decoding',()=
  assert.ok(tasks[1]-tasks[0]<20000,'Skipped ChromaQR is not delayed for 30 seconds');
 });
 
+test('Skipped grayscale color frames use the short recheck window, never the long slow-decode cooldown',()=>{
+ function advanceTo(kind){
+  const scheduler=createAutoScanScheduler(0);
+  let now=0;
+  for(let i=0;i<200;i++){
+   const planned=scheduler.next(now);
+   if(planned===kind)return {scheduler,now};
+   now+=320;
+   scheduler.report(planned,now,120);
+  }
+  assert.fail('Scheduler never planned '+kind);
+ }
+ // After the four mandatory standard reads, find when the kind becomes eligible again.
+ function nextKindAt(scheduler,kind,from){
+  let now=from;
+  for(let i=0;i<300;i++){
+   const planned=scheduler.next(now);
+   scheduler.report(planned,now,120);
+   if(planned===kind)return now;
+   now+=320;
+  }
+  return Infinity;
+ }
+ // A skipped monochrome ChromaQR frame must retry sooner than the normal 15 s spacing.
+ const skipped=advanceTo('chroma');
+ skipped.scheduler.report('chroma',skipped.now+5,5,true);
+ const skippedGap=nextKindAt(skipped.scheduler,'chroma',skipped.now)-skipped.now;
+ assert.ok(skippedGap>=6500,'Skipped ChromaQR must not run before its short recheck window');
+ assert.ok(skippedGap<15000,'Skipped ChromaQR must retry sooner than the normal interval');
+ // A real slow decode of the same kind still enters the long protective cooldown.
+ const slow=advanceTo('chroma');
+ slow.scheduler.report('chroma',slow.now+2500,2500,false);
+ assert.ok(nextKindAt(slow.scheduler,'chroma',slow.now)-slow.now>=30000,
+  'Slow ChromaQR must stay inside its long cooldown');
+ // The same skipped-vs-slow distinction applies to IRIS.
+ const skippedIris=advanceTo('iris');
+ skippedIris.scheduler.report('iris',skippedIris.now+5,5,true);
+ const irisGap=nextKindAt(skippedIris.scheduler,'iris',skippedIris.now)-skippedIris.now;
+ assert.ok(irisGap>=8500,'Skipped IRIS must respect its short recheck window');
+ assert.ok(irisGap<18000,'Skipped IRIS must retry sooner than the normal interval');
+ const slowIris=advanceTo('iris');
+ slowIris.scheduler.report('iris',slowIris.now+2200,2200,false);
+ assert.ok(nextKindAt(slowIris.scheduler,'iris',slowIris.now)-slowIris.now>=35000,
+  'Slow IRIS must stay inside its long cooldown');
+});
+
+test('Long color decode cooldowns start exactly above the configured cost thresholds',()=>{
+ // Decodes at or below the threshold keep the regular interval; only genuinely slow ones cool down.
+ function nextGap(kind,decodeMs){
+  const scheduler=createAutoScanScheduler(0);
+  let now=0,first=null;
+  for(let i=0;i<400;i++){
+   const planned=scheduler.next(now);
+   if(planned===kind){
+    if(first===null){first=now;scheduler.report(kind,now+decodeMs,decodeMs,false)}
+    else return now-first;
+   }else scheduler.report(planned,now,120);
+   now+=320;
+  }
+  return Infinity;
+ }
+ assert.ok(nextGap('chroma',1800)<30000,'ChromaQR at the threshold keeps the regular interval');
+ assert.ok(nextGap('chroma',1801)>=30000,'ChromaQR above the threshold enters the long cooldown');
+ assert.ok(nextGap('iris',1600)<35000,'IRIS at the threshold keeps the regular interval');
+ assert.ok(nextGap('iris',1601)>=35000,'IRIS above the threshold enters the long cooldown');
+});
+
 test('Color pre-check distinguishes monochrome from a colored code',()=>{
  const rgba=new Uint8ClampedArray(100*100*4);
  for(let i=0;i<rgba.length;i+=4){rgba[i]=rgba[i+1]=rgba[i+2]=220;rgba[i+3]=255}

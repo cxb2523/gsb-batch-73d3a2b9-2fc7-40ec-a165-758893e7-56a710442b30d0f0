@@ -1,0 +1,45 @@
+#synth{
+    position:relative;
+    width:900px;
+    height:650px;
+    margin-left:auto;
+    margin-right:auto;
+    margin-top:10vh;
+    display:block;
+    padding:10px;
+
+    background{
+        position:absolute;
+        z-index:1;
+        width:inherit;
+        height:640px;
+        margin: 0 7px;
+    }
+
+    background-img{
+        @extend background;
+        z-index:2;
+        background-image: url('./images/bg.png');
+        background-size: 100vw 900px;
+        opacity:0.5;
+    }
+
+    wood-panel{
+        position:absolute;
+        z-index:3;
+        width:50px;
+        height:inherit;
+        background-image: url('./images/wood.jpg');
+        background-size: 600% 200%;
+        box-shadow: 0px 0px 10px #101010;
+        border-radius:2px;
+
+        &:last-of-type{
+            right:0px;
+        }
+
+        &:first-of-type{
+            left:0px;
+        }
+    }
+}

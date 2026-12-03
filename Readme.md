@@ -42,6 +42,48 @@ Now, if you open your game's HTML file in iOS Safari, you will need to tap the s
   </a>
 </p>
 
+## Behavior
+
+The loader manages one explicit lifecycle: **tap → unlock audio → load game → reveal page**.
+
+* The tap first resumes/plays a silent buffer on the (single, shared) `AudioContext`.
+* The game script is loaded **only after** that unlock succeeds. If the audio
+  context cannot start, the cart is not loaded at all.
+* If the config is missing, audio cannot unlock, or the script fails to load or
+  times out, the overlay shows a visible error and stays tappable for a retry.
+* Repeated/rapid taps start exactly one attempt; extra taps are ignored while
+  an attempt is in flight.
+* The overlay is removed only after the cart's `Module` methods exist. Removing
+  it restores the page's previous `overflow` value and detaches every listener.
+* A timed-out script request is aborted before any retry, so a late response
+  can never boot a second copy of the game behind the overlay.
+* `window.pico8Invoke(name[, args])` is exposed so page chrome can call
+  `Module` methods safely before the cart has loaded.
+
+Optional attributes for tuning:
+
+```html
+<script src="fix-pico8-ios-sound.js"
+        data-original-file="cart.js"
+        data-unlock-timeout-ms="2000"
+        data-load-timeout-ms="10000"></script>
+```
+
+`cart.html` in this repository shows the integration: the Reset / Pause /
+Sound / Fullscreen controls route through `pico8Invoke`, so clicking them
+before the game has loaded is a harmless no-op, and they call the real
+`Module` methods once the cart is ready.
+
+## Tests
+
+`tests/` contains a headless-Chrome acceptance harness using a fake `cart.js`
+and a mock `AudioContext`. It needs Node.js and Chrome (or Edge).
+
+```bash
+node tests/run-tests.js        # fake cart: success / failures / repeat clicks
+node tests/smoke-real-cart.js  # boots the real cart.js with a mock AudioContext
+```
+
 ## Feedback, improvements, comments
 
 Feel free to open an [issue](https://github.com/nucleartide/fix-pico8-ios-sound/issues/new)!

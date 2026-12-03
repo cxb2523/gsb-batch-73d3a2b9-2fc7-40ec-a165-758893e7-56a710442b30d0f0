@@ -10,6 +10,12 @@
 
 canvas#canvas { width: 512px; height: 512px; }
 
+/* Game controls are inert until fix-pico8-ios-sound.js has loaded the cart. */
+.pico8_el[data-pico8-disabled="true"] {
+	opacity: 0.5;
+	cursor: default;
+}
+
 .pico8_el {
 	float:left;
 	width:92px;
@@ -106,26 +112,63 @@ canvas{
 
 		document.addEventListener('keydown', onKeyDown_blocker, false);
 
+		// The Reset / Pause / Sound / Fullscreen controls live outside the cart
+		// script. Before it has loaded, Module and its methods do not exist yet,
+		// so route every click through a no-op-until-ready helper. Nothing here
+		// throws when the game has not finished loading (or if the loader script
+		// itself failed to load).
+		function pico8Control(action, args) {
+			if (window.pico8Invoke) {
+				window.pico8Invoke(action, args);
+				return;
+			}
+			var mod = window.Module;
+			if (mod && typeof mod[action] === "function") {
+				mod[action].apply(mod, args || []);
+			}
+		}
+
+		// Reflect readiness on the controls. The click handlers stay safe before
+		// Module exists; this poll only toggles the disabled styling.
+		(function watchPico8Ready_forControls() {
+			var controls = document.querySelectorAll('.pico8_el[data-pico8-action]');
+			var started = Date.now();
+
+			function update() {
+				var ready = !!(window.pico8IsReady && window.pico8IsReady());
+				for (var i = 0; i < controls.length; i++) {
+					if (ready) controls[i].removeAttribute('data-pico8-disabled');
+					else controls[i].setAttribute('data-pico8-disabled', 'true');
+				}
+				return ready;
+			}
+
+			if (update()) return;
+			var poll = setInterval(function() {
+				if (update() || Date.now() - started > 5 * 60 * 1000) clearInterval(poll);
+			}, 250);
+		})();
+
 	</script>
         
 	<br>
 
-	<div class=pico8_el onclick="Module.pico8Reset();">
+	<div class=pico8_el data-pico8-action="pico8Reset" onclick="pico8Control('pico8Reset');">
 
 	<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAaklEQVR4Ae2dOwoAMQhE15A+rfc/3bZ7AlMnQfywCkKsfcgMM9ZP+QHtIn0vLeBAFduiFdQ/0DmvtR5LXJ6CPSXe2ZXcFNlTxFbemKrbZPs35XogeS9xeQr+anT6LzoOwEDwZJ7jwhXUnwkTTiDQ2Ja34AAAABB0RVh0TG9kZVBORwAyMDExMDIyMeNZtsEAAAAASUVORK5CYII=" alt="Reset" width=12 height=	12/>
 
 	Reset</div>
 
-	<div class=pico8_el onclick="Module.pico8TogglePaused();">
+	<div class=pico8_el data-pico8-action="pico8TogglePaused" onclick="pico8Control('pico8TogglePaused');">
 
 	<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAPUlEQVR4Ae3doQ0AIAxEUWABLPtPh2WCq26DwFSU/JPNT166QSu/Hg86W9dwLte+diP7AwAAAAAAgD+A+jM2ZAgo84I0PgAAABB0RVh0TG9kZVBORwAyMDExMDIyMeNZtsEAAAAASUVORK5CYII=" alt="Pause" width=12 height=12/>
 
 	Pause</div>
-	<div class=pico8_el onclick="Module.requestFullScreen(true, false);">
+	<div class=pico8_el data-pico8-action="requestFullScreen" onclick="pico8Control('requestFullScreen', [true, false]);">
 	<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAaklEQVR4Ae2dsQ1AIQhExfze1v2ns3UCrfgFhmgUUAoGgHscp21wX9BqaZoDojbB96OkDJKNcTN2BHTyYNYmoT2BlPL7BKgcPfHjAVXKKadkHOn9K1r16N0czN6a95N8mnA7Aq2fTZ3Af3UKmCSMazL8HwAAABB0RVh0TG9kZVBORwAyMDExMDIyMeNZtsEAAAAASUVORK5CYII=" alt="Fullscreen" width=12 height=12/>
 
 	Fullscreen</div>
-	<div class=pico8_el onclick="Module.pico8ToggleSound();">
+	<div class=pico8_el data-pico8-action="pico8ToggleSound" onclick="pico8Control('pico8ToggleSound');">
 	<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAXklEQVR4Ae2doQ4AIQxD4YLH8v9fh+ULhjpxxSwLg2uyapr1JRu1iV5Z+1BGl4+xNpX38SYo2uRvYiT5LwEmt+ocgXVLrhPEgBiw8Q5w7/kueSkK+D2tJO4E/I3GrwkqQCBabEj/4QAAABB0RVh0TG9kZVBORwAyMDExMDIyMeNZtsEAAAAASUVORK5CYII=" alt="Toggle Sound" width=12 height=12/>
 	
 	Sound</div>

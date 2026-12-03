@@ -28,8 +28,10 @@ export class Weapon {
     this.reserve = CONFIG.reserveAmmo;
     this.state = 'ready'; // ready | cycling | reloading
     this.timer = 0;
-    this.inFlight = [];
     this.reloadQueued = false;
+    // In-flight rounds belong to the mission state (game.flight), so weapon
+    // resets must not flush them on their own: the Game decides when to
+    // freeze, drop or start a fresh set.
   }
 
   get totalAmmo() {
@@ -138,7 +140,8 @@ export class Weapon {
     const muzzle = origin.clone().addScaledVector(dir, 1.2);
     muzzle.y -= g.controls.scoped ? 0.12 : 0.18;
     g.effects.tracer(muzzle, end, t);
-    this.inFlight.push(shot);
+    // The round lands later; the flight track decides when (if ever) it settles.
+    g.flight.launch(shot);
   }
 
   // Explain a miss relative to the nearest living target along the shot line.
@@ -198,14 +201,6 @@ export class Weapon {
             this.startReload();
           }
         }
-      }
-    }
-    for (let i = this.inFlight.length - 1; i >= 0; i--) {
-      const s = this.inFlight[i];
-      s.t -= dt;
-      if (s.t <= 0) {
-        this.inFlight.splice(i, 1);
-        this.game.resolveShot(s);
       }
     }
   }

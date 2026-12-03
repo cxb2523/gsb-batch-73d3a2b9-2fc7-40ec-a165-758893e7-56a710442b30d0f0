@@ -32,6 +32,31 @@ Double-click it to play in Chrome or Edge, with no Node or server required. A pr
 
 Other scripts: `npm run build` produces a normal static build in `dist/`, and `npm run preview` serves it.
 
+### Tests
+
+```bash
+npm test          # unit tests for the mission state (no browser)
+npm run test:e2e  # headless browser checks of the delayed-shot scenarios
+```
+
+`npm run test:e2e` starts its own Vite server, drives a real mission in a headless
+Chromium (through the game's drag input mode), and covers pause/resume, mission
+ending, restart and the out-of-ammo rule. It looks for a Playwright-managed
+Chromium, a normal Chrome/Edge install, or `SNIPER_BROWSER_PATH`.
+
+Manual check (no scripting needed), after `npm start`:
+
+1. Fire at a target and immediately press `Esc`. Wait longer than the flight
+   time, then resume. The hit, hit marker and score only appear after resuming,
+   and only once.
+2. Fire a round and, while it is still in the air, let the mission end (for
+   example, shoot a second civilian). The score and kill count in the results
+   screen match the values at the moment the mission ended and never change.
+3. Fire a round, press `Esc`, choose *RESTART MISSION*. The new mission starts
+   at 0 score and 0 kills, and no delayed hit notice appears.
+4. Empty the magazine on the last round and watch it fly: the mission does not
+   end with "out of ammunition" until that round has landed.
+
 ## Controls
 
 | Input | Action |
@@ -82,6 +107,11 @@ and the status (**MOVING**, **IN COVER**, or **EXPOSED**). The panel only appear
   The reticle also has **1 / 2 / 3** holdover ticks for 100 / 200 / 300 m.
 - Hit detection is decided the moment you fire, so you don't need to lead moving targets.
   The impact, hit marker and target reaction play out after the bullet's flight time.
+- In-flight rounds are part of the mission state. Pausing freezes them and resuming
+  continues from the remaining flight time. An ending mission discards them, so the
+  final score and kill count stop changing. Restarting clears them, so no hit from
+  the previous run can land in the new one. "Out of ammunition" is only called once
+  nothing is still in the air.
 - Every miss tells you why, for example `MISS · 0.6 m LOW — hold higher at 243 m`, `… wind pushed 0.3 m right`,
   or `BLOCKED BY COVER`. A spark and dust puff show where the round landed.
 
@@ -95,6 +125,9 @@ src/
   main.js               Boot, WebGL check, error screen
   game.js               Renderer, state machine (title → briefing → playing ⇄ paused → results), scoring
   config.js             All tuning values + ballistics helpers
+  mission/
+    flight.js           In-flight rounds: freeze, resume, discard, reset (mission state, not effects)
+    rules.js            Mission-end rules, including "out of ammo only with nothing in the air"
   style.css             HUD / menu styling
   world/
     sky.js              Sunset sky shader, sun direction, fog colour
@@ -113,6 +146,11 @@ src/
   audio/audio.js        WebAudio-synthesised wind, shot, bolt, reload, hit, alarm, UI sounds
   ui/hud.js             HUD updates, ID panel, hold mark, feed, warnings
   ui/screens.js         Menu screens and button wiring
+tests/
+  flight.test.mjs       Unit tests for the in-flight round state
+  rules.test.mjs        Unit tests for the mission-end rules
+  e2e.test.mjs          Headless-browser checks (pause, ending, restart, ammo)
+  harness/scenarios.mjs Page-side test kit and the scripted scenarios
 ```
 
 ## Known limitations

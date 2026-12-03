@@ -14,6 +14,8 @@ import { Viewmodel } from './player/viewmodel.js';
 import { audio } from './audio/audio.js';
 import { Hud } from './ui/hud.js';
 import { Screens } from './ui/screens.js';
+import { FlightTrack } from './mission/flight.js';
+import { missionOutcome } from './mission/rules.js';
 
 const SETTINGS_KEY = 'rooftop-sniper-settings';
 
@@ -70,6 +72,7 @@ export class Game {
     this.hud = new Hud();
     this.controls = new Controls(this);
     this.weapon = new Weapon(this);
+    this.flight = new FlightTrack();
     this.screens = new Screens(this);
     this.raycaster = new THREE.Raycaster();
     this.wind = { speed: 1.2, target: 1.2, timer: 10 };
@@ -112,6 +115,9 @@ export class Game {
       hostileHits: 0,
     };
     this.pendingEnd = null;
+    // A fresh mission starts with no rounds in the air, so nothing from the
+    // previous run can land and score here.
+    this.flight.reset();
   }
 
   getColliders() {
@@ -122,6 +128,7 @@ export class Game {
   showTitle() {
     this.controls.releaseLock();
     this.state = 'title';
+    this.flight.purge();
     this.hud.show(false);
     this.hud.clearTransient();
     this.controls.reset();
@@ -139,6 +146,8 @@ export class Game {
 
   startMission() {
     audio.init();
+    // resetMission clears the previous run's rounds and bumps the epoch, so a
+    // late resolve from the old mission can never reach the new score.
     this.resetMission();
     this.targets.reset();
     this.weapon.reset();
@@ -195,6 +204,12 @@ export class Game {
 
   // ---------------- combat ----------------
   resolveShot(shot) {
+    // Rounds are settled by the flight track, which only hands back live
+    // rounds from the current mission. Guard here too so a stale reference can
+    // never touch a later mission's score or kill count, and nothing settles
+    // once the mission has entered its end sequence.
+    if (this.state !== 'playing') return;
+    if (!this.flight.belongs(shot)) return;
     const m = this.mission;
     const S = CONFIG.score;
     const tg = shot.target;
@@ -236,22 +251,26 @@ export class Game {
   checkEnd() {
     if (this.pendingEnd) return;
     const m = this.mission;
-    const remaining = this.targets.hostilesRemaining();
-    if (m.civHits >= CONFIG.maxCivilianHits) {
-      this.endMission(false, `${m.civHits} civilians hit. The operation is compromised.`);
-    } else if (remaining === 0) {
-      this.endMission(true, 'All hostiles eliminated before last light.');
-    } else if (m.timeLeft <= 0) {
-      m.timeLeft = 0;
-      this.endMission(false, `The sun has set — ${remaining} hostile${remaining > 1 ? 's' : ''} slipped away in the dark.`);
-    } else if (this.weapon.totalAmmo === 0 && this.weapon.inFlight.length === 0) {
-      this.endMission(false, `Out of ammunition with ${remaining} hostile${remaining > 1 ? 's' : ''} remaining.`);
-    }
+    const outcome = missionOutcome({
+      civHits: m.civHits,
+      hostilesRemaining: this.targets.hostilesRemaining(),
+      timeLeft: m.timeLeft,
+      // A round still in the air means the magazine is not really spent yet.
+      ammoLeft: this.weapon.totalAmmo,
+      inFlight: this.flight.length,
+      maxCivilianHits: CONFIG.maxCivilianHits,
+    });
+    if (!outcome) return;
+    if (outcome.timeout) m.timeLeft = 0;
+    this.endMission(outcome.success, outcome.reason);
   }
 
   endMission(success, reason) {
     this.pendingEnd = { success, reason, t: success ? 1.6 : 1.2 };
     this.state = 'ending';
+    // The mission is over: rounds still in the air are abandoned rather than
+    // settled, so the final score and kill count are frozen from here on.
+    this.flight.purge();
     this.controls.toggleScope(false);
     this.hud.setIdPanel(null);
     this.hud.setHoldMark(null);
@@ -344,35 +363,55 @@ export class Game {
   frame() {
     this.timer.update();
     const dt = Math.min(this.timer.getDelta(), 0.05);
+    this.step(dt);
+    this.render(dt);
+  }
+
+  // Fixed-step simulation, independent of rendering. `render()` calls it once
+  // per frame; tests and debug tooling can call it directly to advance the
+  // game without waiting on the compositor.
+  frameTick(dt) {
+    this.step(dt);
+  }
+
+  step(dt) {
     const st = this.state;
     const active = st === 'playing' && this.controls.inputActive();
     const simulate = st === 'title' || st === 'briefing' || st === 'ending' || active;
 
     if (st === 'playing') this.hud.setLockPrompt(!active);
 
-    if (simulate) {
-      this.time += dt;
-      this.updateWind(dt);
-      this.ambient.update(dt, this.wind.speed, this.camera);
-      this.targets.update(dt, this.time, this.effects);
-      this.effects.update(dt);
-      if (st === 'playing' || st === 'ending') {
-        this.controls.update(dt);
-        this.weapon.update(dt);
-      }
-      if (st === 'playing') {
-        this.mission.timeLeft -= dt;
-        this.updateAim();
-        this.hud.update(this);
-        this.checkEnd();
-      } else if (st === 'ending') {
-        this.hud.update(this);
-        this.pendingEnd.t -= dt;
-        if (this.pendingEnd.t <= 0) this.finishMission();
-      } else {
-        this.titleCamera(dt);
-      }
+    if (!simulate) return;
+    this.time += dt;
+    this.updateWind(dt);
+    this.ambient.update(dt, this.wind.speed, this.camera);
+    this.targets.update(dt, this.time, this.effects);
+    this.effects.update(dt);
+    if (st === 'playing' || st === 'ending') {
+      this.controls.update(dt);
+      this.weapon.update(dt);
     }
+    if (st === 'playing') {
+      // Rounds only fly while the mission is running. This branch is the only
+      // caller that advances them; pause/ending/restart never reach it, so a
+      // paused round keeps its remaining flight time for the resume.
+      for (const shot of this.flight.advance(dt, true)) this.resolveShot(shot);
+      this.mission.timeLeft -= dt;
+      this.updateAim();
+      this.hud.update(this);
+      this.checkEnd();
+    } else if (st === 'ending') {
+      this.hud.update(this);
+      this.pendingEnd.t -= dt;
+      if (this.pendingEnd.t <= 0) this.finishMission();
+    } else {
+      this.titleCamera(dt);
+    }
+  }
+
+  render(dt) {
+    const st = this.state;
+    const simulate = st === 'title' || st === 'briefing' || st === 'ending' || (st === 'playing' && this.controls.inputActive());
 
     // ---------- render ----------
     const r = this.renderer;

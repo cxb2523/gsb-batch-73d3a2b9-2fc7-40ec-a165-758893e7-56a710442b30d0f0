@@ -14,6 +14,8 @@ import {
   getAspectRatio,
   getImageDimensions,
   initWorker,
+  invalidateThumbnailPath,
+  onThumbnailInvalidated,
   type CachedImage,
 } from '../utils/imageLoader';
 import { t, type LocaleKey } from '../i18n/locales';
@@ -718,6 +720,64 @@ export const PhotoGalleryWidget: React.FC<PhotoGalleryWidgetProps> = ({
   useEffect(() => {
     initWorker(api.getWorkerUrl());
   }, [api]);
+
+  // Invalidation des caches de miniatures quand un fichier média est
+  // remplacé (modify), supprimé (delete) ou renommé (rename) :
+  // purge IndexedDB (image + #thumb), fait changer de génération les
+  // chargements en cours et notifie ci-dessous pour purger le cache
+  // mémoire du composant. Sans cela, l'ancienne image reste servie.
+  useEffect(() => {
+    if (!app?.vault) return undefined;
+    const vault = app.vault as unknown as {
+      on?: (name: string, callback: (file: { path: string; extension?: string }, oldPath?: string) => void) => unknown;
+      off?: (name: string, callback: (...args: unknown[]) => void) => void;
+    };
+
+    const isMediaPath = (p: string, ext?: string): boolean => {
+      const e = (ext || p.split('.').pop() || '').toLowerCase();
+      return IMG_EXT.includes(e) || VIDEO_EXT.includes(e);
+    };
+
+    const invalidateForFile = (file: { path: string; extension?: string }, oldPath?: string) => {
+      const candidates = [file?.path, oldPath].filter((p): p is string => typeof p === 'string' && p.length > 0);
+      let touched = false;
+      candidates.forEach((p) => {
+        // Pour le chemin courant on utilise l'extension du fichier ; pour
+        // l'ancien chemin (rename), on déduit l'extension du chemin.
+        if (!isMediaPath(p, p === file?.path ? file.extension : undefined)) return;
+        touched = true;
+        void invalidateThumbnailPath(p);
+      });
+      if (touched) refreshGallery();
+    };
+
+    const onModify = (file: { path: string; extension?: string }) => invalidateForFile(file);
+    const onDelete = (file: { path: string; extension?: string }) => invalidateForFile(file);
+    const onRename = (file: { path: string; extension?: string }, oldPath?: string) =>
+      invalidateForFile(file, oldPath);
+
+    vault.on?.('modify', onModify);
+    vault.on?.('delete', onDelete);
+    vault.on?.('rename', onRename);
+
+    return () => {
+      vault.off?.('modify', onModify as (...args: unknown[]) => void);
+      vault.off?.('delete', onDelete as (...args: unknown[]) => void);
+      vault.off?.('rename', onRename as (...args: unknown[]) => void);
+    };
+  }, [app, refreshGallery]);
+
+  // Réaction à l'invalidation émise par le chargeur (événement vault ou
+  // appel direct) : retire le bitmap décodé du cache mémoire et force un
+  // nouveau passage de layout / redessin ; la boucle canvas relance alors
+  // le chargement qui partira du cache IndexedDB purgé.
+  useEffect(() => {
+    const unsubscribe = onThumbnailInvalidated((path) => {
+      cacheRef.current.delete(path);
+      setLayoutVersion((v) => v + 1);
+    });
+    return unsubscribe;
+  }, []);
 
   // Préchargement des images et miniatures vidéo en arrière-plan
   // Prioritizes visible images first, then loads the rest progressively

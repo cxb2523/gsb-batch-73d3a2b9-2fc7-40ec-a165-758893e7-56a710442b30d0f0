@@ -914,9 +914,9 @@ var require_react_development = __commonJS({
               }
             });
             if (payload._status === Uninitialized) {
-              var pending2 = payload;
-              pending2._status = Pending;
-              pending2._result = thenable;
+              var pending = payload;
+              pending._status = Pending;
+              pending._result = thenable;
             }
           }
           if (payload._status === Resolved) {
@@ -12662,12 +12662,12 @@ var require_react_dom_development = __commonJS({
                     if (updateQueue === null) ;
                     else {
                       var sharedQueue = updateQueue.shared;
-                      var pending2 = sharedQueue.pending;
-                      if (pending2 === null) {
+                      var pending = sharedQueue.pending;
+                      if (pending === null) {
                         update.next = update;
                       } else {
-                        update.next = pending2.next;
-                        pending2.next = update;
+                        update.next = pending.next;
+                        pending.next = update;
                       }
                       sharedQueue.pending = update;
                     }
@@ -12932,12 +12932,12 @@ var require_react_dom_development = __commonJS({
             }
           }
           if (isUnsafeClassRenderPhaseUpdate()) {
-            var pending2 = sharedQueue.pending;
-            if (pending2 === null) {
+            var pending = sharedQueue.pending;
+            if (pending === null) {
               update.next = update;
             } else {
-              update.next = pending2.next;
-              pending2.next = update;
+              update.next = pending.next;
+              pending.next = update;
             }
             sharedQueue.pending = update;
             return unsafe_markUpdateLaneFromFiberToRoot(fiber, lane);
@@ -14376,12 +14376,12 @@ var require_react_dom_development = __commonJS({
         }
         function enqueueRenderPhaseUpdate(queue, update) {
           didScheduleRenderPhaseUpdateDuringThisPass = didScheduleRenderPhaseUpdate = true;
-          var pending2 = queue.pending;
-          if (pending2 === null) {
+          var pending = queue.pending;
+          if (pending === null) {
             update.next = update;
           } else {
-            update.next = pending2.next;
-            pending2.next = update;
+            update.next = pending.next;
+            pending.next = update;
           }
           queue.pending = update;
         }
@@ -24520,6 +24520,7 @@ var import_obsidian = require("obsidian");
 var DB_NAME = "lumina-image-cache";
 var DB_VERSION = 1;
 var STORE_NAME = "images";
+var VIDEO_THUMB_SUFFIX = "#thumb";
 function openDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -24563,6 +24564,27 @@ function setCachedBlob(path, blob) {
     }).finally(() => db.close());
   });
 }
+function deleteCachedBlob(path) {
+  return openDB().then((db) => {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const req = tx.objectStore(STORE_NAME).delete(path);
+      req.onsuccess = () => resolve();
+      req.onerror = () => {
+        var _a, _b;
+        return reject(new Error((_b = (_a = req.error) == null ? void 0 : _a.message) != null ? _b : "Failed to delete from cache"));
+      };
+    }).finally(() => db.close());
+  });
+}
+async function invalidateCachedPath(path) {
+  await Promise.all(
+    [path, path + VIDEO_THUMB_SUFFIX].map(
+      (key) => deleteCachedBlob(key).catch(() => {
+      })
+    )
+  );
+}
 
 // src/utils/imageLoader.ts
 function getImageDimensions(cached) {
@@ -24575,157 +24597,306 @@ function getAspectRatio(cached) {
   const { w, h } = getImageDimensions(cached);
   return w && h ? w / h : 1.5;
 }
-function loadFromBlobMain(blob, onLoad, onError) {
-  const url = URL.createObjectURL(blob);
-  const img = new Image();
-  img.onload = () => {
-    URL.revokeObjectURL(url);
-    onLoad(img);
-  };
-  img.onerror = () => {
-    URL.revokeObjectURL(url);
-    onError();
-  };
-  img.src = url;
+function loadBlobOnMain(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Failed to decode image blob on main thread"));
+    };
+    img.src = url;
+  });
 }
-function loadFromUrlMain(url, onLoad, onError) {
-  const img = new Image();
-  img.onload = () => onLoad(img);
-  img.onerror = onError;
-  img.src = url;
+function loadUrlOnMain(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to load image url on main thread"));
+    img.src = url;
+  });
 }
+async function loadImageOnMain(url, path) {
+  let blob = null;
+  try {
+    blob = await getCachedBlob(path);
+  } catch (e) {
+    return loadUrlOnMain(url);
+  }
+  if (blob) {
+    return loadBlobOnMain(blob);
+  }
+  try {
+    const response = await (0, import_obsidian.requestUrl)({ url });
+    const freshBlob = new Blob([response.arrayBuffer]);
+    setCachedBlob(path, freshBlob).catch(() => {
+    });
+    return await loadBlobOnMain(freshBlob);
+  } catch (e) {
+    return loadUrlOnMain(url);
+  }
+}
+var WorkerTimeoutError = class extends Error {
+  constructor() {
+    super("Lumina image worker timed out");
+    this.name = "WorkerTimeoutError";
+  }
+};
 var worker = null;
-var nextId = 0;
-var pending = /* @__PURE__ */ new Map();
+var nextWorkerId = 0;
+var workerAttempts = /* @__PURE__ */ new Map();
+var workerTimeoutMs = 15e3;
+var videoTimeoutMs = 3e4;
 function initWorker(workerUrl) {
   if (worker) return;
   try {
-    worker = new Worker(workerUrl);
-    worker.onmessage = (e) => {
-      const { id, bitmap, error } = e.data;
-      const cb = pending.get(id);
-      if (!cb) return;
-      clearTimeout(cb.timeout);
-      pending.delete(id);
-      if (error) cb.onError();
-      else if (bitmap) cb.onLoad(bitmap);
+    const w = new Worker(workerUrl);
+    worker = w;
+    w.onmessage = (e) => {
+      const data = e.data;
+      const id = data == null ? void 0 : data.id;
+      if (!id) return;
+      const attempt = workerAttempts.get(id);
+      if (!attempt || attempt.settled) return;
+      attempt.settled = true;
+      clearTimeout(attempt.timer);
+      workerAttempts.delete(id);
+      if (data.error || !data.bitmap) {
+        attempt.reject(new Error("Lumina image worker reported a decode error"));
+      } else {
+        attempt.resolve(data.bitmap);
+      }
     };
-    worker.onerror = () => {
+    w.onerror = () => {
       worker = null;
-      pending.forEach((cb) => cb.onError());
-      pending.clear();
+      try {
+        w.terminate();
+      } catch (e) {
+      }
+      workerAttempts.forEach((attempt, id) => {
+        if (attempt.settled) return;
+        attempt.settled = true;
+        clearTimeout(attempt.timer);
+        workerAttempts.delete(id);
+        attempt.reject(new Error("Lumina image worker crashed"));
+      });
     };
   } catch (e) {
     worker = null;
   }
 }
-function loadImage(url, path, onLoad, onError, workerUrl) {
-  if (workerUrl) initWorker(workerUrl);
-  const tryWorker = () => {
+function workerDecode(url, path) {
+  return new Promise((resolve, reject) => {
     if (!worker) {
-      fallbackMain();
+      reject(new Error("Lumina image worker is not available"));
       return;
     }
-    const id = `img-${++nextId}`;
-    const timeout = setTimeout(() => {
-      const cb = pending.get(id);
-      if (cb) {
-        pending.delete(id);
-        fallbackMain();
-      }
-    }, 15e3);
-    pending.set(id, {
-      onLoad: (bitmap) => onLoad(bitmap),
-      onError: fallbackMain,
-      timeout
-    });
-    worker.postMessage({ id, url, path });
-  };
-  const fallbackMain = () => {
-    getCachedBlob(path).then((blob) => {
-      if (blob) {
-        loadFromBlobMain(blob, onLoad, onError);
-        return;
-      }
-      (0, import_obsidian.requestUrl)({ url }).then((response) => new Blob([response.arrayBuffer])).then((blob2) => {
-        setCachedBlob(path, blob2).catch(() => {
-        });
-        loadFromBlobMain(blob2, onLoad, onError);
-      }).catch(() => loadFromUrlMain(url, onLoad, onError));
-    }).catch(() => loadFromUrlMain(url, onLoad, onError));
-  };
-  if (worker) tryWorker();
-  else fallbackMain();
-}
-var VIDEO_THUMB_SUFFIX = "#thumb";
-function captureVideoFrame(url, thumbKey, onLoad, onError) {
-  const video = document.createElement("video");
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = "metadata";
-  const cleanup = () => {
-    video.src = "";
-    video.load();
-  };
-  video.onerror = () => {
-    cleanup();
-    onError();
-  };
-  video.onseeked = () => {
+    const id = `img-${++nextWorkerId}`;
+    const timer = setTimeout(() => {
+      const attempt2 = workerAttempts.get(id);
+      if (!attempt2 || attempt2.settled) return;
+      attempt2.settled = true;
+      clearTimeout(attempt2.timer);
+      workerAttempts.delete(id);
+      reject(new WorkerTimeoutError());
+    }, workerTimeoutMs);
+    const attempt = { id, settled: false, timer, resolve, reject };
+    workerAttempts.set(id, attempt);
     try {
-      const c = document.createElement("canvas");
-      c.width = video.videoWidth;
-      c.height = video.videoHeight;
-      if (c.width === 0 || c.height === 0) {
-        cleanup();
-        onError();
-        return;
-      }
-      const ctx = c.getContext("2d");
-      if (!ctx) {
-        cleanup();
-        onError();
-        return;
-      }
-      ctx.drawImage(video, 0, 0);
-      createImageBitmap(c).then(
-        (bitmap) => {
-          cleanup();
-          c.toBlob(
-            (blob) => {
-              if (blob) setCachedBlob(thumbKey, blob).catch(() => {
-              });
-            },
-            "image/jpeg",
-            0.85
-          );
-          onLoad(bitmap);
-        },
-        () => {
-          cleanup();
-          onError();
-        }
-      );
-    } catch (e) {
-      cleanup();
+      worker.postMessage({ id, url, path });
+    } catch (err) {
+      attempt.settled = true;
+      clearTimeout(timer);
+      workerAttempts.delete(id);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+var inflightJobs = /* @__PURE__ */ new Map();
+var keyEpochs = /* @__PURE__ */ new Map();
+function currentEpoch(key) {
+  var _a;
+  return (_a = keyEpochs.get(key)) != null ? _a : 0;
+}
+function acquireJob(key, start) {
+  const epoch = currentEpoch(key);
+  const existing = inflightJobs.get(key);
+  if (existing && existing.epoch === epoch) {
+    return { promise: existing.promise, epoch };
+  }
+  const promise = start();
+  const job = { key, epoch, promise };
+  inflightJobs.set(key, job);
+  const release = () => {
+    if (inflightJobs.get(key) === job) inflightJobs.delete(key);
+  };
+  promise.then(release, release);
+  return { promise, epoch };
+}
+function subscribeToJob(promise, key, epoch, onLoad, onError) {
+  let delivered = false;
+  promise.then(
+    (value) => {
+      if (delivered) return;
+      delivered = true;
+      if (currentEpoch(key) !== epoch) return;
+      onLoad(value);
+    },
+    () => {
+      if (delivered) return;
+      delivered = true;
+      if (currentEpoch(key) !== epoch) return;
       onError();
     }
+  );
+}
+var invalidationListeners = /* @__PURE__ */ new Set();
+function onThumbnailInvalidated(listener) {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
   };
-  video.onloadedmetadata = () => {
-    video.currentTime = Math.min(0.5, video.duration * 0.1);
-  };
-  video.src = url;
-  video.load();
+}
+async function invalidateThumbnailPath(path) {
+  if (!path) return;
+  await invalidateCachedPath(path);
+  const keys = [path, path + VIDEO_THUMB_SUFFIX];
+  for (const key of keys) {
+    keyEpochs.set(key, currentEpoch(key) + 1);
+    const job = inflightJobs.get(key);
+    if (job) inflightJobs.delete(key);
+  }
+  invalidationListeners.forEach((listener) => {
+    try {
+      listener(path);
+    } catch (e) {
+    }
+  });
+}
+async function loadImagePipeline(url, path) {
+  if (worker) {
+    try {
+      return await workerDecode(url, path);
+    } catch (e) {
+    }
+  }
+  return loadImageOnMain(url, path);
+}
+function loadImage(url, path, onLoad, onError, workerUrl) {
+  if (workerUrl) initWorker(workerUrl);
+  const key = path;
+  const job = acquireJob(key, () => loadImagePipeline(url, path));
+  subscribeToJob(job.promise, key, job.epoch, onLoad, onError);
+}
+function captureVideoFrame(url, thumbKey) {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      video.onerror = null;
+      video.onseeked = null;
+      video.onloadedmetadata = null;
+      video.src = "";
+      video.load();
+    };
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Video thumbnail capture timed out"));
+    }, videoTimeoutMs);
+    video.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Video frame capture failed"));
+    };
+    video.onseeked = () => {
+      if (settled) return;
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        if (canvas.width === 0 || canvas.height === 0) {
+          settled = true;
+          cleanup();
+          reject(new Error("Video has no decodable dimensions"));
+          return;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          settled = true;
+          cleanup();
+          reject(new Error("2D canvas context unavailable"));
+          return;
+        }
+        ctx.drawImage(video, 0, 0);
+        createImageBitmap(canvas).then(
+          (bitmap) => {
+            if (settled) {
+              try {
+                bitmap.close();
+              } catch (e) {
+              }
+              return;
+            }
+            settled = true;
+            cleanup();
+            canvas.toBlob(
+              (blob) => {
+                if (blob) setCachedBlob(thumbKey, blob).catch(() => {
+                });
+              },
+              "image/jpeg",
+              0.85
+            );
+            resolve(bitmap);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err instanceof Error ? err : new Error("createImageBitmap failed for video frame"));
+          }
+        );
+      } catch (err) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error("Video frame capture failed"));
+      }
+    };
+    video.onloadedmetadata = () => {
+      video.currentTime = Math.min(0.5, video.duration * 0.1);
+    };
+    video.src = url;
+    video.load();
+  });
+}
+async function loadVideoThumbnailPipeline(url, thumbKey) {
+  const cachedBlob = await getCachedBlob(thumbKey).catch(() => null);
+  if (cachedBlob) {
+    try {
+      return await createImageBitmap(cachedBlob);
+    } catch (e) {
+    }
+  }
+  return captureVideoFrame(url, thumbKey);
 }
 function loadVideoThumbnail(url, path, onLoad, onError) {
-  const thumbKey = path + VIDEO_THUMB_SUFFIX;
-  getCachedBlob(thumbKey).then((blob) => {
-    if (blob) {
-      createImageBitmap(blob).then(onLoad).catch(onError);
-      return;
-    }
-    captureVideoFrame(url, thumbKey, onLoad, onError);
-  }).catch(() => captureVideoFrame(url, thumbKey, onLoad, onError));
+  const key = path + VIDEO_THUMB_SUFFIX;
+  const job = acquireJob(key, () => loadVideoThumbnailPipeline(url, key));
+  subscribeToJob(job.promise, key, job.epoch, onLoad, onError);
 }
 
 // src/i18n/locales.ts
@@ -27193,6 +27364,44 @@ var PhotoGalleryWidget = ({
   (0, import_react5.useEffect)(() => {
     initWorker(api.getWorkerUrl());
   }, [api]);
+  (0, import_react5.useEffect)(() => {
+    var _a2, _b2, _c2;
+    if (!(app == null ? void 0 : app.vault)) return void 0;
+    const vault = app.vault;
+    const isMediaPath = (p, ext) => {
+      const e = (ext || p.split(".").pop() || "").toLowerCase();
+      return IMG_EXT.includes(e) || VIDEO_EXT.includes(e);
+    };
+    const invalidateForFile = (file, oldPath) => {
+      const candidates = [file == null ? void 0 : file.path, oldPath].filter((p) => typeof p === "string" && p.length > 0);
+      let touched = false;
+      candidates.forEach((p) => {
+        if (!isMediaPath(p, p === (file == null ? void 0 : file.path) ? file.extension : void 0)) return;
+        touched = true;
+        void invalidateThumbnailPath(p);
+      });
+      if (touched) refreshGallery();
+    };
+    const onModify = (file) => invalidateForFile(file);
+    const onDelete = (file) => invalidateForFile(file);
+    const onRename = (file, oldPath) => invalidateForFile(file, oldPath);
+    (_a2 = vault.on) == null ? void 0 : _a2.call(vault, "modify", onModify);
+    (_b2 = vault.on) == null ? void 0 : _b2.call(vault, "delete", onDelete);
+    (_c2 = vault.on) == null ? void 0 : _c2.call(vault, "rename", onRename);
+    return () => {
+      var _a3, _b3, _c3;
+      (_a3 = vault.off) == null ? void 0 : _a3.call(vault, "modify", onModify);
+      (_b3 = vault.off) == null ? void 0 : _b3.call(vault, "delete", onDelete);
+      (_c3 = vault.off) == null ? void 0 : _c3.call(vault, "rename", onRename);
+    };
+  }, [app, refreshGallery]);
+  (0, import_react5.useEffect)(() => {
+    const unsubscribe = onThumbnailInvalidated((path) => {
+      cacheRef.current.delete(path);
+      setLayoutVersion((v) => v + 1);
+    });
+    return unsubscribe;
+  }, []);
   (0, import_react5.useEffect)(() => {
     const cache = cacheRef.current;
     const timeouts = [];
@@ -33773,7 +33982,77 @@ var VirtualSearchService = class {
   }
 };
 
+// src/utils/fileTypes.ts
+var FILE_EXTENSIONS = {
+  // Images
+  images: ["jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "tiff", "tif", "ico", "avif", "apng"],
+  // Vidéos
+  videos: ["mp4", "webm", "mov", "avi", "mkv", "ogv", "m4v", "flv", "wmv"],
+  // Audio
+  audio: ["mp3", "wav", "ogg", "flac", "aac", "m4a", "wma"],
+  // Documents
+  documents: ["pdf", "doc", "docx", "odt", "txt", "rtf", "tex"],
+  // Tableurs
+  spreadsheets: ["xls", "xlsx", "ods", "csv"],
+  // Présentations
+  presentations: ["ppt", "pptx", "odp"],
+  // Code
+  code: [
+    "js",
+    "ts",
+    "jsx",
+    "tsx",
+    "py",
+    "java",
+    "c",
+    "cpp",
+    "cs",
+    "php",
+    "rb",
+    "go",
+    "rs",
+    "swift",
+    "kt",
+    "scala",
+    "r",
+    "lua",
+    "sh",
+    "bash"
+  ],
+  // Web
+  web: ["html", "htm", "css", "scss", "sass", "less", "xml", "json", "yaml", "yml"],
+  // 3D & Design
+  threeD: ["fbx", "obj", "gltf", "glb", "stl", "3ds", "blend", "dae", "ply"],
+  // Images vectorielles & Design
+  design: ["ai", "eps", "psd", "xcf", "sketch", "fig"],
+  // Archives
+  archives: ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"],
+  // Autres
+  others: ["md", "markdown", "epub", "mobi", "apk", "dmg", "iso"]
+};
+var ALL_SUPPORTED_EXTENSIONS = [
+  ...FILE_EXTENSIONS.images,
+  ...FILE_EXTENSIONS.videos,
+  ...FILE_EXTENSIONS.audio,
+  ...FILE_EXTENSIONS.documents,
+  ...FILE_EXTENSIONS.spreadsheets,
+  ...FILE_EXTENSIONS.presentations,
+  ...FILE_EXTENSIONS.code,
+  ...FILE_EXTENSIONS.web,
+  ...FILE_EXTENSIONS.threeD,
+  ...FILE_EXTENSIONS.design,
+  ...FILE_EXTENSIONS.archives,
+  ...FILE_EXTENSIONS.others
+];
+
 // src/main.ts
+var THUMBNAIL_MEDIA_EXTENSIONS = /* @__PURE__ */ new Set([
+  ...FILE_EXTENSIONS.images,
+  ...FILE_EXTENSIONS.videos
+]);
+function isThumbnailMediaFile(file) {
+  return THUMBNAIL_MEDIA_EXTENSIONS.has(file.extension.toLowerCase());
+}
 function getWorkerUrl() {
   try {
     const dir = typeof __dirname === "string" ? __dirname : ".";
@@ -34044,6 +34323,26 @@ var LuminaPlugin = class extends import_obsidian12.Plugin {
         if (file instanceof import_obsidian12.TFile) {
           this.tagManager.clearTags(file.path);
         }
+      })
+    );
+    const invalidateMediaThumbnail = (file, oldPath) => {
+      if (!isThumbnailMediaFile(file)) return;
+      void invalidateThumbnailPath(file.path);
+      if (oldPath && oldPath !== file.path) void invalidateThumbnailPath(oldPath);
+    };
+    this.registerEvent(
+      this.app.vault.on("modify", (file) => {
+        if (file instanceof import_obsidian12.TFile) invalidateMediaThumbnail(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("delete", (file) => {
+        if (file instanceof import_obsidian12.TFile) invalidateMediaThumbnail(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        if (file instanceof import_obsidian12.TFile) invalidateMediaThumbnail(file, oldPath);
       })
     );
     this.registerEvent(

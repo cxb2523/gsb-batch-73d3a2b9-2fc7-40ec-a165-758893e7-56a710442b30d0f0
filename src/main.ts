@@ -12,6 +12,18 @@ import { LuminaBlockProcessor } from './services/LuminaBlockProcessor';
 import { VirtualSearchService } from './services/VirtualSearchService';
 import { TagManagerModal, BatchTagModal } from './components/TagModals';
 import { initDebugLog, debugLog } from './utils/debugLog';
+import { invalidateThumbnailPath } from './utils/imageLoader';
+import { FILE_EXTENSIONS } from './utils/fileTypes';
+
+/** Extensions dont les miniatures sont gérées par le cache Lumina. */
+const THUMBNAIL_MEDIA_EXTENSIONS = new Set<string>([
+  ...FILE_EXTENSIONS.images,
+  ...FILE_EXTENSIONS.videos,
+]);
+
+function isThumbnailMediaFile(file: TFile): boolean {
+  return THUMBNAIL_MEDIA_EXTENSIONS.has(file.extension.toLowerCase());
+}
 
 function getWorkerUrl(): string {
   try {
@@ -379,6 +391,32 @@ export default class LuminaPlugin extends Plugin {
         if (file instanceof TFile) {
           this.tagManager.clearTags(file.path);
         }
+      })
+    );
+
+    // Invalidation du cache des miniatures (IndexedDB images + frames
+    // vidéo) dès qu'un média est modifié, supprimé ou renommé. Cette
+    // écoute vit pendant toute la durée du plugin : même si la vue
+    // galerie est fermée au moment du remplacement, la prochaine
+    // ouverture recharge le contenu courant au lieu de l'ancien cache.
+    const invalidateMediaThumbnail = (file: TFile, oldPath?: string) => {
+      if (!isThumbnailMediaFile(file)) return;
+      void invalidateThumbnailPath(file.path);
+      if (oldPath && oldPath !== file.path) void invalidateThumbnailPath(oldPath);
+    };
+    this.registerEvent(
+      this.app.vault.on('modify', (file) => {
+        if (file instanceof TFile) invalidateMediaThumbnail(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on('delete', (file) => {
+        if (file instanceof TFile) invalidateMediaThumbnail(file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on('rename', (file, oldPath) => {
+        if (file instanceof TFile) invalidateMediaThumbnail(file, oldPath);
       })
     );
 

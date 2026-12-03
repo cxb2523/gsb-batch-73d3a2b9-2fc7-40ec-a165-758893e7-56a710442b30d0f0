@@ -1,10 +1,26 @@
 /**
  * Charge les images avec Worker (createImageBitmap) + cache IndexedDB.
- * Fallback sur le thread principal si le worker échoue (ex: app://).
+ * Fallback sur le thread principal si le worker échoue ou timeout (ex: app://).
+ *
+ * Trois chaînes sont rendues cohérentes :
+ *  1. Invalidation : `invalidateThumbnailPath(path)` supprime l'entrée
+ *     image (`path`) et la miniature vidéo (`path#thumb`) d'IndexedDB,
+ *     fait passer la clé à une nouvelle génération et notifie les
+ *     abonnés (`onThumbnailInvalidated`) pour purger les caches mémoire.
+ *  2. Déduplication : une seule pipeline réelle par clé de chemin
+ *     concurrente ; tous les appelants partagent la même promesse, donc
+ *     le même résultat ou le même échec (un seul décodage).
+ *  3. Timeout worker : chaque tentative worker possède un jeton de
+ *     règlement unique ; après le repli main thread, la réponse tardive
+ *     du worker est ignorée (tentative retirée + flag settled), sans
+ *     second callback ni écrasement du résultat livré.
+ *
+ * Les minuteurs et enregistrements de pending sont toujours nettoyés
+ * (succès, erreur worker, timeout, invalidation).
  */
 
 import { requestUrl } from 'obsidian';
-import { getCachedBlob, setCachedBlob } from './imageCache';
+import { getCachedBlob, setCachedBlob, invalidateCachedPath, VIDEO_THUMB_SUFFIX } from './imageCache';
 
 export type CachedImage = HTMLImageElement | ImageBitmap;
 
@@ -20,65 +36,345 @@ export function getAspectRatio(cached: CachedImage): number {
   return w && h ? w / h : 1.5;
 }
 
-function loadFromBlobMain(
-  blob: Blob,
-  onLoad: (img: HTMLImageElement | ImageBitmap) => void,
-  onError: () => void
-): void {
-  const url = URL.createObjectURL(blob);
-  const img = new Image();
-  img.onload = () => {
-    URL.revokeObjectURL(url);
-    onLoad(img);
-  };
-  img.onerror = () => {
-    URL.revokeObjectURL(url);
-    onError();
-  };
-  img.src = url;
+type TimerHandle = ReturnType<typeof setTimeout>;
+
+/* ------------------------------------------------------------------ */
+/* Thread principal : décodage des blobs / URLs                       */
+/* ------------------------------------------------------------------ */
+
+function loadBlobOnMain(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Failed to decode image blob on main thread'));
+    };
+    img.src = url;
+  });
 }
 
-function loadFromUrlMain(
-  url: string,
-  onLoad: (img: HTMLImageElement) => void,
-  onError: () => void
-): void {
-  const img = new Image();
-  img.onload = () => onLoad(img);
-  img.onerror = onError;
-  img.src = url;
+function loadUrlOnMain(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to load image url on main thread'));
+    img.src = url;
+  });
+}
+
+/**
+ * Repli thread principal, dans le même ordre que le comportement historique :
+ * cache IndexedDB -> requestUrl -> blob décodé -> chargement direct de l'URL.
+ */
+async function loadImageOnMain(url: string, path: string): Promise<HTMLImageElement> {
+  let blob: Blob | null = null;
+  try {
+    blob = await getCachedBlob(path);
+  } catch {
+    return loadUrlOnMain(url);
+  }
+  if (blob) {
+    // Échec de décodage du blob en cache : erreur terminale (comme avant).
+    return loadBlobOnMain(blob);
+  }
+  try {
+    const response = await requestUrl({ url });
+    const freshBlob = new Blob([response.arrayBuffer]);
+    setCachedBlob(path, freshBlob).catch(() => {});
+    return await loadBlobOnMain(freshBlob);
+  } catch {
+    return loadUrlOnMain(url);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Worker : tentative unique gardée par jeton + timeout               */
+/* ------------------------------------------------------------------ */
+
+interface WorkerAttempt {
+  id: string;
+  settled: boolean;
+  timer: TimerHandle;
+  resolve: (bitmap: ImageBitmap) => void;
+  reject: (error: unknown) => void;
+}
+
+class WorkerTimeoutError extends Error {
+  constructor() {
+    super('Lumina image worker timed out');
+    this.name = 'WorkerTimeoutError';
+  }
 }
 
 let worker: Worker | null = null;
-let nextId = 0;
-const pending = new Map<
-  string,
-  { onLoad: (img: ImageBitmap) => void; onError: () => void; timeout: ReturnType<typeof setTimeout> }
->();
+let nextWorkerId = 0;
+const workerAttempts = new Map<string, WorkerAttempt>();
+let workerTimeoutMs = 15000;
+let videoTimeoutMs = 30000;
+
+export interface ThumbnailLoaderConfig {
+  workerTimeoutMs?: number;
+  videoTimeoutMs?: number;
+}
+
+/** Permet de régler les timeouts (principalement pour les tests locaux). */
+export function configureThumbnailLoader(config: ThumbnailLoaderConfig): void {
+  if (typeof config.workerTimeoutMs === 'number' && config.workerTimeoutMs > 0) {
+    workerTimeoutMs = config.workerTimeoutMs;
+  }
+  if (typeof config.videoTimeoutMs === 'number' && config.videoTimeoutMs > 0) {
+    videoTimeoutMs = config.videoTimeoutMs;
+  }
+}
+
+/** État interne utile à la vérification des nettoyages (tests/debug). */
+export function getThumbnailLoaderState(): {
+  inflightKeys: string[];
+  workerAttemptCount: number;
+  epochs: Record<string, number>;
+} {
+  const epochs: Record<string, number> = {};
+  keyEpochs.forEach((value, key) => {
+    epochs[key] = value;
+  });
+  return {
+    inflightKeys: Array.from(inflightJobs.keys()),
+    workerAttemptCount: workerAttempts.size,
+    epochs,
+  };
+}
+
+/** Réinitialise l'état singleton (échantillons de vérification locale). */
+export function resetThumbnailLoaderForTest(): void {
+  workerAttempts.forEach((attempt) => {
+    attempt.settled = true;
+    clearTimeout(attempt.timer);
+  });
+  workerAttempts.clear();
+  inflightJobs.clear();
+  keyEpochs.clear();
+  worker = null;
+  nextWorkerId = 0;
+}
 
 export function initWorker(workerUrl: string): void {
   if (worker) return;
   try {
-    worker = new Worker(workerUrl);
-    worker.onmessage = (e: MessageEvent<{ id: string; bitmap?: ImageBitmap; error?: true }>) => {
-      const { id, bitmap, error } = e.data;
-      const cb = pending.get(id);
-      if (!cb) return;
-      clearTimeout(cb.timeout);
-      pending.delete(id);
-      if (error) cb.onError();
-      else if (bitmap) cb.onLoad(bitmap);
+    const w = new Worker(workerUrl);
+    worker = w;
+    w.onmessage = (e: MessageEvent<{ id: string; bitmap?: ImageBitmap; error?: true }>) => {
+      const data = e.data as { id?: string; bitmap?: ImageBitmap; error?: true } | null;
+      const id = data?.id;
+      if (!id) return;
+      const attempt = workerAttempts.get(id);
+      // Si la tentative a déjà été réglée (timeout/repli, erreur worker,
+      // invalidation), la réponse tardive est purement ignorée.
+      if (!attempt || attempt.settled) return;
+      attempt.settled = true;
+      clearTimeout(attempt.timer);
+      workerAttempts.delete(id);
+      if (data.error || !data.bitmap) {
+        attempt.reject(new Error('Lumina image worker reported a decode error'));
+      } else {
+        attempt.resolve(data.bitmap);
+      }
     };
-    worker.onerror = () => {
+    w.onerror = () => {
+      // Worker inutilisable (ex: URL app:// refusée) : on rejette toutes
+      // les tentatives en cours pour déclencher le repli main thread, et on
+      // nettoie minuteurs + enregistrements.
       worker = null;
-      pending.forEach((cb) => cb.onError());
-      pending.clear();
+      try {
+        w.terminate();
+      } catch {
+        /* ignore */
+      }
+      workerAttempts.forEach((attempt, id) => {
+        if (attempt.settled) return;
+        attempt.settled = true;
+        clearTimeout(attempt.timer);
+        workerAttempts.delete(id);
+        attempt.reject(new Error('Lumina image worker crashed'));
+      });
     };
   } catch {
     worker = null;
   }
 }
 
+function workerDecode(url: string, path: string): Promise<ImageBitmap> {
+  return new Promise<ImageBitmap>((resolve, reject) => {
+    if (!worker) {
+      reject(new Error('Lumina image worker is not available'));
+      return;
+    }
+    const id = `img-${++nextWorkerId}`;
+    const timer = setTimeout(() => {
+      const attempt = workerAttempts.get(id);
+      if (!attempt || attempt.settled) return;
+      attempt.settled = true;
+      clearTimeout(attempt.timer);
+      workerAttempts.delete(id);
+      // Le repli main thread prend le relais ; la réponse éventuelle du
+      // worker sera ignorée par le handler onmessage (entrée supprimée).
+      reject(new WorkerTimeoutError());
+    }, workerTimeoutMs);
+
+    const attempt: WorkerAttempt = { id, settled: false, timer, resolve, reject };
+    workerAttempts.set(id, attempt);
+    try {
+      worker.postMessage({ id, url, path });
+    } catch (err) {
+      attempt.settled = true;
+      clearTimeout(timer);
+      workerAttempts.delete(id);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Déduplication par chemin + générations d'invalidation               */
+/* ------------------------------------------------------------------ */
+
+interface InflightJob {
+  key: string;
+  epoch: number;
+  promise: Promise<unknown>;
+}
+
+const inflightJobs = new Map<string, InflightJob>();
+const keyEpochs = new Map<string, number>();
+
+function currentEpoch(key: string): number {
+  return keyEpochs.get(key) ?? 0;
+}
+
+/**
+ * Retourne l'unique job actif pour la clé. Les appels concurrents avec la
+ * même génération partagent la même promesse ; après invalidation la
+ * génération change et un nouveau job est démarré.
+ */
+function acquireJob<T>(
+  key: string,
+  start: () => Promise<T>
+): { promise: Promise<T>; epoch: number } {
+  const epoch = currentEpoch(key);
+  const existing = inflightJobs.get(key);
+  if (existing && existing.epoch === epoch) {
+    return { promise: existing.promise as Promise<T>, epoch };
+  }
+  const promise = start();
+  const job: InflightJob = { key, epoch, promise };
+  inflightJobs.set(key, job);
+  const release = () => {
+    if (inflightJobs.get(key) === job) inflightJobs.delete(key);
+  };
+  promise.then(release, release);
+  return { promise, epoch };
+}
+
+/**
+ * Abonne un callback public au job partagé. Une livraison d'une génération
+ * périmée (fichier invalidé pendant le chargement) est supprimée : elle ne
+ * doit jamais écraser le résultat de la nouvelle génération.
+ */
+function subscribeToJob<T>(
+  promise: Promise<T>,
+  key: string,
+  epoch: number,
+  onLoad: (img: T) => void,
+  onError: () => void
+): void {
+  let delivered = false;
+  promise.then(
+    (value) => {
+      if (delivered) return;
+      delivered = true;
+      if (currentEpoch(key) !== epoch) return;
+      onLoad(value);
+    },
+    () => {
+      if (delivered) return;
+      delivered = true;
+      if (currentEpoch(key) !== epoch) return;
+      onError();
+    }
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Invalidation (fichier modifié / supprimé / renommé)               */
+/* ------------------------------------------------------------------ */
+
+export type ThumbnailInvalidationListener = (path: string) => void;
+const invalidationListeners = new Set<ThumbnailInvalidationListener>();
+
+/** S'abonne aux invalidations de miniatures ; retourne la désinscription. */
+export function onThumbnailInvalidated(listener: ThumbnailInvalidationListener): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
+
+/**
+ * Invalide le cache d'un chemin source :
+ *  - supprime l'image IndexedDB (`path`) et la miniature vidéo (`path#thumb`) ;
+ *  - incrémente la génération des jobs en cours pour ces clés (leurs
+ *    résultats tardifs sont ignorés) et détache les jobs du registre ;
+ *  - notifie les abonnés (cache mémoire React, etc.) APRÈS la purge IDB.
+ */
+export async function invalidateThumbnailPath(path: string): Promise<void> {
+  if (!path) return;
+  // Purge d'abord le stockage persistant : la rechargement déclenché par
+  // la notification lira obligatoirement le contenu courant.
+  await invalidateCachedPath(path);
+
+  const keys = [path, path + VIDEO_THUMB_SUFFIX];
+  for (const key of keys) {
+    keyEpochs.set(key, currentEpoch(key) + 1);
+    const job = inflightJobs.get(key);
+    if (job) inflightJobs.delete(key);
+  }
+
+  invalidationListeners.forEach((listener) => {
+    try {
+      listener(path);
+    } catch {
+      /* un abonné défaillant ne doit pas interrompre l'invalidation */
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Images                                                             */
+/* ------------------------------------------------------------------ */
+
+async function loadImagePipeline(url: string, path: string): Promise<CachedImage> {
+  // Le worker vérifie lui-même IndexedDB, récupère le fichier et décode.
+  if (worker) {
+    try {
+      return await workerDecode(url, path);
+    } catch {
+      // Timeout ou erreur worker -> repli thread principal. La réponse
+      // tardive du worker est gardée par le jeton de tentative.
+    }
+  }
+  return loadImageOnMain(url, path);
+}
+
+/**
+ * Charge une image (Worker + IndexedDB, repli main thread).
+ * Signature publique historique conservée.
+ * Les appels concurrents pour le même `path` ne déclenchent qu'un seul
+ * décodage et partagent le résultat ou l'échec.
+ */
 export function loadImage(
   url: string,
   path: string,
@@ -87,124 +383,131 @@ export function loadImage(
   workerUrl?: string
 ): void {
   if (workerUrl) initWorker(workerUrl);
-
-  const tryWorker = () => {
-    if (!worker) {
-      fallbackMain();
-      return;
-    }
-    const id = `img-${++nextId}`;
-    const timeout = setTimeout(() => {
-      const cb = pending.get(id);
-      if (cb) {
-        pending.delete(id);
-        fallbackMain();
-      }
-    }, 15000);
-    pending.set(id, {
-      onLoad: (bitmap) => onLoad(bitmap),
-      onError: fallbackMain,
-      timeout,
-    });
-    worker.postMessage({ id, url, path });
-  };
-
-  const fallbackMain = () => {
-    getCachedBlob(path)
-      .then((blob) => {
-        if (blob) {
-          loadFromBlobMain(blob, onLoad, onError);
-          return;
-        }
-        requestUrl({ url })
-          .then((response) => new Blob([response.arrayBuffer]))
-          .then((blob) => {
-            setCachedBlob(path, blob).catch(() => {});
-            loadFromBlobMain(blob, onLoad, onError);
-          })
-          .catch(() => loadFromUrlMain(url, onLoad as (i: HTMLImageElement) => void, onError));
-      })
-      .catch(() => loadFromUrlMain(url, onLoad as (i: HTMLImageElement) => void, onError));
-  };
-
-  if (worker) tryWorker();
-  else fallbackMain();
+  const key = path;
+  const job = acquireJob(key, () => loadImagePipeline(url, path));
+  subscribeToJob(job.promise, key, job.epoch, onLoad, onError);
 }
 
-const VIDEO_THUMB_SUFFIX = '#thumb';
+/* ------------------------------------------------------------------ */
+/* Miniatures vidéo (frame capturée sur le thread principal)         */
+/* ------------------------------------------------------------------ */
 
-function captureVideoFrame(
-  url: string,
-  thumbKey: string,
-  onLoad: (img: ImageBitmap) => void,
-  onError: () => void
-): void {
-  const video = document.createElement('video');
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'metadata';
+function captureVideoFrame(url: string, thumbKey: string): Promise<ImageBitmap> {
+  return new Promise<ImageBitmap>((resolve, reject) => {
+    const video = document.createElement('video') as HTMLVideoElement;
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
 
-  const cleanup = () => {
-    video.src = '';
-    video.load();
-  };
+    let settled = false;
+    let timer: TimerHandle | null = null;
 
-  video.onerror = () => {
-    cleanup();
-    onError();
-  };
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      video.onerror = null;
+      video.onseeked = null;
+      video.onloadedmetadata = null;
+      video.src = '';
+      video.load();
+    };
 
-  video.onseeked = () => {
-    try {
-      const c = document.createElement('canvas');
-      c.width = video.videoWidth;
-      c.height = video.videoHeight;
-      if (c.width === 0 || c.height === 0) {
-        cleanup();
-        onError();
-        return;
-      }
-      const ctx = c.getContext('2d');
-      if (!ctx) {
-        cleanup();
-        onError();
-        return;
-      }
-      ctx.drawImage(video, 0, 0);
-      createImageBitmap(c).then(
-        (bitmap) => {
-          cleanup();
-          c.toBlob(
-            (blob) => {
-              if (blob) setCachedBlob(thumbKey, blob).catch(() => {});
-            },
-            'image/jpeg',
-            0.85
-          );
-          onLoad(bitmap);
-        },
-        () => {
-          cleanup();
-          onError();
-        }
-      );
-    } catch {
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      onError();
+      reject(new Error('Video thumbnail capture timed out'));
+    }, videoTimeoutMs);
+
+    video.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Video frame capture failed'));
+    };
+
+    video.onseeked = () => {
+      if (settled) return;
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        if (canvas.width === 0 || canvas.height === 0) {
+          settled = true;
+          cleanup();
+          reject(new Error('Video has no decodable dimensions'));
+          return;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          settled = true;
+          cleanup();
+          reject(new Error('2D canvas context unavailable'));
+          return;
+        }
+        ctx.drawImage(video, 0, 0);
+        createImageBitmap(canvas).then(
+          (bitmap) => {
+            if (settled) {
+              try {
+                bitmap.close();
+              } catch {
+                /* ignore */
+              }
+              return;
+            }
+            settled = true;
+            cleanup();
+            // Persistance best-effort de la miniature JPEG.
+            canvas.toBlob(
+              (blob) => {
+                if (blob) setCachedBlob(thumbKey, blob).catch(() => {});
+              },
+              'image/jpeg',
+              0.85
+            );
+            resolve(bitmap);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err instanceof Error ? err : new Error('createImageBitmap failed for video frame'));
+          }
+        );
+      } catch (err) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error('Video frame capture failed'));
+      }
+    };
+
+    video.onloadedmetadata = () => {
+      video.currentTime = Math.min(0.5, video.duration * 0.1);
+    };
+
+    video.src = url;
+    video.load();
+  });
+}
+
+async function loadVideoThumbnailPipeline(url: string, thumbKey: string): Promise<ImageBitmap> {
+  const cachedBlob = await getCachedBlob(thumbKey).catch(() => null);
+  if (cachedBlob) {
+    try {
+      return await createImageBitmap(cachedBlob);
+    } catch {
+      // Blob de cache corrompu : on recapture une frame depuis la vidéo.
     }
-  };
-
-  video.onloadedmetadata = () => {
-    video.currentTime = Math.min(0.5, video.duration * 0.1);
-  };
-
-  video.src = url;
-  video.load();
+  }
+  return captureVideoFrame(url, thumbKey);
 }
 
 /**
- * Charge une miniature vidéo (frame à ~0.5s) et la met en cache.
- * Utilise IndexedDB pour persister entre sessions.
+ * Charge une miniature vidéo (frame à ~0.5s) et la met en cache IndexedDB.
+ * Signature publique historique conservée. Les appels concurrents pour le
+ * même chemin partagent une seule capture / un seul décodage.
  */
 export function loadVideoThumbnail(
   url: string,
@@ -212,15 +515,7 @@ export function loadVideoThumbnail(
   onLoad: (img: ImageBitmap) => void,
   onError: () => void
 ): void {
-  const thumbKey = path + VIDEO_THUMB_SUFFIX;
-
-  getCachedBlob(thumbKey)
-    .then((blob) => {
-      if (blob) {
-        createImageBitmap(blob).then(onLoad).catch(onError);
-        return;
-      }
-      captureVideoFrame(url, thumbKey, onLoad, onError);
-    })
-    .catch(() => captureVideoFrame(url, thumbKey, onLoad, onError));
+  const key = path + VIDEO_THUMB_SUFFIX;
+  const job = acquireJob(key, () => loadVideoThumbnailPipeline(url, key));
+  subscribeToJob(job.promise, key, job.epoch, onLoad, onError);
 }

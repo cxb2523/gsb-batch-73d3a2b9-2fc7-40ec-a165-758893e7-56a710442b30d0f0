@@ -28,6 +28,9 @@ Thumbs.db
 # Source maps (generated in dev)
 *.map
 
+# Local thumbnail verification build output
+test/.build/
+
 # Env
 .env
 .env.local

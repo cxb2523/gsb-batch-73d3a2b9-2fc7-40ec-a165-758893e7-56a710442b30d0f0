@@ -10,6 +10,8 @@ declare namespace Twitch {
     });
 
     addEventListener(event: TwitchEvent, callback: () => void): void;
+    removeEventListener(event: TwitchEvent, callback: () => void): void;
+    destroy(): void;
     getCurrentTime(): number;
     isPaused(): boolean;
     pause(): void;

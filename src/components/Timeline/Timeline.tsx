@@ -111,7 +111,12 @@ export function Timeline(props: TimelineProps) {
           }}
         />
       </div>
-      <div className="timestamps" ref={tsRef} onClick={handleClick}>
+      <div
+        className="timestamps"
+        ref={tsRef}
+        onClick={handleClick}
+        data-testid="timeline"
+      >
         <svg>
           {lines}
           {position}

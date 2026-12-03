@@ -26,6 +26,13 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
   player?: Twitch.Player;
   delayRef?: React.RefObject<HTMLInputElement | null>;
   startTimer?: number;
+  // Event constant captured at subscription time so teardown does not depend
+  // on the Twitch global still being present.
+  playingEvent?: TwitchEvent;
+  // Bumped every time the selected video changes or the component unmounts;
+  // asynchronous responses carrying an older id must never be applied.
+  requestId = 0;
+  mounted = false;
 
   constructor(props: ViewerProps) {
     super(props);
@@ -42,6 +49,10 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
     return {
       delay: 0,
     };
+  }
+
+  componentDidMount() {
+    this.mounted = true;
   }
 
   componentDidUpdate(prevProps: ViewerProps, prevState: ViewerState) {
@@ -89,7 +100,7 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
           this.player.seek(0);
           this.player.pause();
           this.startTimer = window.setTimeout(() => {
-            if (this.player) {
+            if (this.player && this.mounted) {
               this.player.seek(0);
               this.player.play();
             }
@@ -103,7 +114,49 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
     }
   }
 
+  componentWillUnmount() {
+    this.mounted = false;
+    // Invalidate any in-flight video information request
+    this.requestId++;
+    // Stop a pending start timer and detach the player instance
+    this.clearStartTimer();
+    this.destroyPlayer();
+  }
+
+  clearStartTimer() {
+    if (this.startTimer !== undefined) {
+      window.clearTimeout(this.startTimer);
+      this.startTimer = undefined;
+    }
+  }
+
+  destroyPlayer() {
+    if (this.player !== undefined) {
+      const player = this.player;
+      this.player = undefined;
+      if (typeof Twitch !== 'undefined' && this.playingEvent !== undefined) {
+        try {
+          player.removeEventListener(this.playingEvent, this.startedPlaying);
+        } catch (err) {
+          console.log('Failed to remove player event listener', err);
+        }
+      }
+      try {
+        player.destroy();
+      } catch (err) {
+        console.log('Failed to destroy player', err);
+      }
+      this.playingEvent = undefined;
+    }
+  }
+
   async handleVideoPicked(video: number) {
+    // A new selection supersedes everything in flight: invalidate previous
+    // requests, cancel pending timers and tear down the old player.
+    const requestId = ++this.requestId;
+    this.clearStartTimer();
+    this.destroyPlayer();
+
     this.setState({ video });
 
     // Get video information from API
@@ -116,8 +169,18 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
         },
       }
     );
+    // The user picked another video (or reset) while the request was in
+    // flight, or the component was unmounted: discard this response.
+    if (!this.mounted || requestId !== this.requestId) {
+      return;
+    }
     if (response.status === 200) {
       const json = await response.json();
+      // Re-check after the second await: another selection may have happened
+      // while the body was being read.
+      if (!this.mounted || requestId !== this.requestId) {
+        return;
+      }
       const videoInfo = json.data[0];
       console.log('Got video date: ', videoInfo.created_at);
       const videoDate = new Date(videoInfo.created_at);
@@ -132,14 +195,31 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
       });
     }
 
-    // Create player
-    this.player = new Twitch.Player('player' + this.props.id, {
+    // Create player, unless this request has been superseded meanwhile
+    if (!this.mounted || requestId !== this.requestId) {
+      return;
+    }
+    if (typeof Twitch === 'undefined') {
+      return;
+    }
+    const player = new Twitch.Player('player' + this.props.id, {
       width: '100%',
       height: '100%',
       video,
       autoplay: false,
     });
-    this.player.addEventListener(Twitch.Player.PLAYING, this.startedPlaying);
+    // One last guard before publishing the instance
+    if (!this.mounted || requestId !== this.requestId) {
+      try {
+        player.destroy();
+      } catch (err) {
+        console.log('Failed to destroy superseded player', err);
+      }
+      return;
+    }
+    this.player = player;
+    this.playingEvent = Twitch.Player.PLAYING;
+    this.player.addEventListener(this.playingEvent, this.startedPlaying);
     console.log('Created player', this.player);
   }
 
@@ -164,6 +244,10 @@ export class Viewer extends React.PureComponent<ViewerProps, ViewerState> {
   }
 
   reset() {
+    // Invalidate in-flight requests, cancel timers and release the player
+    this.requestId++;
+    this.clearStartTimer();
+    this.destroyPlayer();
     this.setState({
       delay: 0,
       video: undefined,

@@ -1,6 +1,6 @@
 import React from 'react';
 import './VodSyncApp.css';
-import { VideoInfo, PlayerState } from '../../types';
+import { VideoInfo, PlayerState, PlayerStateBuffering } from '../../types';
 import { Timeline } from '../Timeline/Timeline';
 import { Viewer } from '../Viewer/Viewer';
 
@@ -36,6 +36,7 @@ export class VodSyncApp extends React.PureComponent<
     this.setVideoInfo = this.setVideoInfo.bind(this);
     this.handlePlayerStateChange = this.handlePlayerStateChange.bind(this);
     this.handleSeek = this.handleSeek.bind(this);
+    this.handlePlayerReady = this.handlePlayerReady.bind(this);
     this.changeViewers = this.changeViewers.bind(this);
     this.changePlaying = this.changePlaying.bind(this);
     this.resized = this.resized.bind(this);
@@ -75,6 +76,27 @@ export class VodSyncApp extends React.PureComponent<
       this.interval = undefined;
     }
     window.removeEventListener('resize', this.resized);
+  }
+
+  // Compute the next global state once a buffering set changed. When nobody
+  // is buffering anymore, switch to playing anchored at the seek position.
+  nextStateAfterBufferingChange(
+    buffering: PlayerStateBuffering,
+    videosBuffering: Set<number>
+  ): PlayerState {
+    if (videosBuffering.size > 0) {
+      return {
+        state: 'buffering',
+        position: buffering.position,
+        videosBuffering,
+      };
+    }
+    const offset =
+      (buffering.position.getTime() - new Date().getTime()) / 1000.0;
+    return {
+      state: 'playing',
+      offset,
+    };
   }
 
   resized() {
@@ -123,35 +145,48 @@ export class VodSyncApp extends React.PureComponent<
         videos.delete(id);
       }
 
-      // Update the player state to fall within at least one video
       let playerState = state.playerState;
-      if (state.videos.size > 0) {
-        const videosArray = Array.from(state.videos.values());
+      // A viewer that is reset (or switched to another video) while a seek
+      // is in flight must not keep the whole group stuck in buffering.
+      // Copy the set rather than mutating the one held in state.
+      if (!info && playerState.state === 'buffering') {
+        const videosBuffering = new Set(playerState.videosBuffering);
+        if (videosBuffering.delete(id)) {
+          playerState = this.nextStateAfterBufferingChange(
+            playerState,
+            videosBuffering
+          );
+        }
+      }
+
+      // Update the player state to fall within at least one video
+      if (videos.size > 0) {
+        const videosArray = Array.from(videos.values());
         const start = Math.min(...videosArray.map(v => v.startDate.getTime()));
         const end = Math.max(
           ...videosArray.map(v => v.startDate.getTime() + v.duration * 1000)
         );
-        if (this.state.playerState.state === 'paused') {
-          if (this.state.playerState.position.getTime() < start) {
+        if (playerState.state === 'paused') {
+          if (playerState.position.getTime() < start) {
             playerState = {
               state: 'paused',
               position: new Date(start),
             };
-          } else if (this.state.playerState.position.getTime() > end) {
+          } else if (playerState.position.getTime() > end) {
             playerState = {
               state: 'paused',
               position: new Date(end),
             };
           }
-        } else if (this.state.playerState.state === 'playing') {
+        } else if (playerState.state === 'playing') {
           const minOffset = (start - new Date().getTime()) / 1000.0;
           const maxOffset = (end - new Date().getTime()) / 1000.0;
-          if (this.state.playerState.offset < minOffset) {
+          if (playerState.offset < minOffset) {
             playerState = {
               state: 'playing',
               offset: minOffset,
             };
-          } else if (this.state.playerState.offset > maxOffset) {
+          } else if (playerState.offset > maxOffset) {
             playerState = {
               state: 'playing',
               offset: maxOffset,
@@ -187,31 +222,33 @@ export class VodSyncApp extends React.PureComponent<
   }
 
   handleSeek(position: Date) {
-    // Go to buffering state
-    this.setState({
+    // Go to buffering state. Copy the current video ids into a fresh set so
+    // later updates never mutate a collection held in state.
+    this.setState(state => ({
       playerState: {
         state: 'buffering',
         position,
-        videosBuffering: new Set(this.state.videos.keys()),
+        videosBuffering: new Set(state.videos.keys()),
       },
-    });
+    }));
   }
 
   handlePlayerReady(id: number) {
-    const playerState = this.state.playerState;
-    if (playerState.state === 'buffering') {
-      const { position, videosBuffering } = playerState;
-      videosBuffering.delete(id);
-      if (videosBuffering.size === 0) {
-        const offset = (position.getTime() - new Date().getTime()) / 1000.0;
-        this.setState({
-          playerState: {
-            state: 'playing',
-            offset,
-          },
-        });
+    this.setState(state => {
+      const playerState = state.playerState;
+      if (playerState.state !== 'buffering') {
+        return null;
       }
-    }
+      // Never mutate the set stored in state in place: work on a copy.
+      const videosBuffering = new Set(playerState.videosBuffering);
+      videosBuffering.delete(id);
+      return {
+        playerState: this.nextStateAfterBufferingChange(
+          playerState,
+          videosBuffering
+        ),
+      };
+    });
   }
 
   changeViewers(change: 1 | -1) {
@@ -226,9 +263,22 @@ export class VodSyncApp extends React.PureComponent<
           videos.set(id, info);
         }
       });
+      let playerState = state.playerState;
+      // Viewers that disappear must leave any in-flight buffering set as
+      // well, otherwise the remaining viewers would wait forever.
+      if (playerState.state === 'buffering') {
+        const videosBuffering = new Set(
+          Array.from(playerState.videosBuffering).filter(id => id < viewers)
+        );
+        playerState = this.nextStateAfterBufferingChange(
+          playerState,
+          videosBuffering
+        );
+      }
       return {
         viewers,
         videos,
+        playerState,
       };
     });
     this.resized();

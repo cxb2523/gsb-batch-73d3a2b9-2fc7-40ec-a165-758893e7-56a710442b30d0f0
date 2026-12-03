@@ -1,0 +1,35 @@
+{
+  "name": "plinth",
+  "version": "0.0.0",
+  "description": "Demo of Plinth: browser-based modular audio processing",
+  "private": true,
+  "scripts": {
+    "build": "mkdir -p build && cp -r public/ build && webpack --progress --colors -p",
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "serve ./build",
+    "watch": "webpack --progress --colors --watch"
+  },
+  "author": "Russel Simmons <russ@rsimmons.org>",
+  "license": "MIT",
+  "devDependencies": {
+    "babel-core": "^6.22.1",
+    "babel-loader": "^6.2.10",
+    "babel-plugin-transform-object-rest-spread": "^6.23.0",
+    "babel-preset-es2015": "^6.22.0",
+    "babel-preset-react": "^6.24.1",
+    "html-loader": "^0.4.4",
+    "serve": "^5.1.2",
+    "svg-url-loader": "^2.0.1",
+    "webpack": "^2.2.1"
+  },
+  "dependencies": {
+    "drag-drop-webkit-mobile": "^1.2.0",
+    "file-saver": "^1.3.3",
+    "lz-string": "^1.4.4",
+    "query-string": "^4.3.2",
+    "react": "^15.5.4",
+    "react-dom": "^15.5.4",
+    "rusha": "^0.8.5",
+    "utf-8": "^1.0.0"
+  }
+}

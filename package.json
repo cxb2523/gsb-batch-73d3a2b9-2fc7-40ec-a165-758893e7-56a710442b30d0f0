@@ -32,7 +32,8 @@
   },
   "scripts": {
     "build": "npx typescript --allowJs --declaration --emitDeclarationOnly index.js",
-    "test": "standard"
+    "lint": "standard",
+    "test": "node --test"
   },
   "funding": [
     {

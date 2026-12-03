@@ -40,6 +40,22 @@ Enable/unmute the WebAudio API on iOS, even while the mute switch is on.
 
 Call this function as early as possible so that the user event handlers can be registered and you don't miss any user interactions which could have been used to unmnute the audio.
 
+## Tests
+
+The suite uses Node's built-in test runner and mocked `window`, `navigator`,
+`document`, and `AudioContext` — no browser or third-party dependencies are
+needed:
+
+```
+npm test
+```
+
+It covers successful unlock, a single path failing and retrying on a later
+activation, concurrent events creating at most one `<audio>` /
+`AudioContext` per path, resource release on failure, listener removal after
+cleanup, idempotent repeated calls, and terminal failure after the retry
+budget is exhausted. Lint with `npm run lint` (JavaScript Standard Style).
+
 ## thanks
 
 The techniques used within this package were inspired by:

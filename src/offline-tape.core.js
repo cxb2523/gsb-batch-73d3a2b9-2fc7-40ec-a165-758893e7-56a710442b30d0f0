@@ -15,6 +15,19 @@
   /** Global Methods **/
   /***************************************************************************/
 
+  // 21-point equal-power-ish fade curves. They MUST have exactly 21 entries:
+  // assigning past the end of a Float32Array throws in strict mode.
+  var FADE_IN_CURVE = new Float32Array([
+    0.0, 0.00724, 0.01594, 0.0268, 0.04022, 0.05813, 0.08227, 0.11741,
+    0.17249, 0.27165, 0.5, 0.7344, 0.8355, 0.8885, 0.9234, 0.9479, 0.9657,
+    0.9793, 0.9901, 0.9988, 1
+  ]);
+  var FADE_OUT_CURVE = new Float32Array([
+    1, 0.9988, 0.9901, 0.9793, 0.9657, 0.9479, 0.9234, 0.8885, 0.8355,
+    0.7344, 0.5, 0.27615, 0.17249, 0.11741, 0.08227, 0.05813, 0.04022,
+    0.0268, 0.01594, 0.00724, 0.0
+  ]);
+
   /**
    * Create the global controller. All contained methods and properties apply
    * to all sounds that are currently playing or will be in the future.
@@ -33,130 +46,110 @@
     render: function(o) {
       var self = this;
       var bufferSources = {};
-      self.buses = o.buses;
-      self.clips = o.clips;
-      self.instruments = o.instruments;
+      self.buses = o.buses || [];
+      self.clips = o.clips || [];
+      self.instruments = o.instruments || [];
       var nextEffect;
       var buses = {};
-      self.buses.forEach(function(bus) {
-        buses[bus.id] = {};
-        buses[bus.id] = self.ctx.createGain();
-        buses[bus.id].gain.value = bus.gain || 1;
-        var nodeToConnect = buses[bus.id];
-        var nextEffect;
 
+      // Bus: gain node (bus.gain) -> bus effects in array order -> destination.
+      // Every clip and instrument routed to a bus passes through its gain node,
+      // so bus.gain scales everything on that bus.
+      self.buses.forEach(function(bus) {
+        var busGain = self.ctx.createGain();
+        busGain.gain.value = (bus.gain !== undefined && bus.gain !== null) ? bus.gain : 1;
+        buses[bus.id] = busGain;
+        var nodeToConnect = busGain;
         if (Array.isArray(bus.effects)) {
           for (var i = 0; i < bus.effects.length; i ++) {
             nextEffect = bus.effects[i];
             nodeToConnect.connect(nextEffect.input);
-            nodeToConnect = bus.effects[i].output;
+            nodeToConnect = nextEffect.output;
           }
         }
         nodeToConnect.connect(self.ctx.destination);
       });
 
+      // Clip: source -> clipGain (fades only) -> clip effects in array order -> bus.
+      // clipGain and bus.gain are in series, so the final gain is their product.
       self.clips.forEach(function(clip) {
-        bufferSources[clip.id] = self.ctx.createBufferSource();
-        bufferSources[clip.id].buffer = clip.buffer;
-        bufferSources[clip.id].startTime = clip.startTime;
-        bufferSources[clip.id].offset = clip.offset;
-        bufferSources[clip.id].duration = clip.duration;
-        bufferSources[clip.id].fadeLeft = clip.fadeLeft;
-        bufferSources[clip.id].fadeRight = clip.fadeRight;
-        bufferSources[clip.id].clipGain = self.ctx.createGain();
-        bufferSources[clip.id].connect(bufferSources[clip.id].clipGain);
-        var nodeToConnect = bufferSources[clip.id].clipGain;
+        var source = self.ctx.createBufferSource();
+        source.buffer = clip.buffer;
+        var clipGain = self.ctx.createGain();
+        source.connect(clipGain);
+        var nodeToConnect = clipGain;
         if (clip.effects && clip.effects.length) {
           for (var i = 0; i < clip.effects.length; i ++) {
             nextEffect = clip.effects[i];
             nodeToConnect.connect(nextEffect.input);
-            nodeToConnect = clip.effects[i].output;
+            nodeToConnect = nextEffect.output;
           }
         }
         nodeToConnect.connect(buses[clip.destination]);
+        bufferSources[clip.id] = {
+          source: source,
+          clipGain: clipGain,
+          startTime: clip.startTime || 0,
+          offset: clip.offset || 0,
+          duration: (clip.duration !== undefined && clip.duration !== null)
+            ? clip.duration
+            : clip.buffer.duration - (clip.offset || 0),
+          fadeLeft: clip.fadeLeft || 0,
+          fadeRight: clip.fadeRight || 0
+        };
       });
 
+      // Instruments are patched into their bus (not the destination directly),
+      // so bus.gain applies to them too.
       self.instruments.forEach(function(instrument) {
         instrument.setDestination(buses[instrument.trackId]);
       });
 
       Object.keys(bufferSources).forEach(function(key) {
         var obj = bufferSources[key];
-        obj.clipGain.gain.value = 1;
-      
-        if (obj.fadeLeft > 0) {
-          obj.clipGain.gain.setValueAtTime(0, obj.startTime);
-            var waveArray = new Float32Array(19);
-            waveArray[0] = 0.0;
-            waveArray[1] = 0.00724;
-            waveArray[2] = 0.01594;
-            waveArray[3] = 0.0268;
-            waveArray[4] = 0.04022;
-            waveArray[5] = 0.05813;
-            waveArray[6] = 0.08227;
-            waveArray[7] = 0.11741;
-            waveArray[8] = 0.17249;
-            waveArray[9] = 0.27165;
-            waveArray[10] = 0.5;
-            waveArray[11] = 0.7344;
-            waveArray[12] = 0.8355;
-            waveArray[13] = 0.8885;
-            waveArray[14] = 0.9234;
-            waveArray[15] = 0.9479;
-            waveArray[16] = 0.9657;
-            waveArray[17] = 0.9793;
-            waveArray[18] = 0.9901;
-            waveArray[19] = 0.9988;
-            waveArray[20] = 1;
-            obj.clipGain.gain.setValueCurveAtTime(waveArray, obj.startTime, obj.fadeLeft);
-        } else {
-          obj.clipGain.gain.setValueAtTime(1, obj.startTime);
+        var startTime = obj.startTime;
+        var duration = obj.duration;
+        var endTime = startTime + duration;
+        // Fades must not cross the clip boundaries: clamp them into
+        // [startTime, endTime]. If fadeLeft + fadeRight exceeds the clip
+        // length, fadeLeft wins and fadeRight gets what is left.
+        var fadeLeft = Math.max(0, Math.min(obj.fadeLeft, duration));
+        var fadeRight = Math.max(0, Math.min(obj.fadeRight, duration - fadeLeft));
+        var gain = obj.clipGain.gain;
+
+        gain.setValueAtTime(fadeLeft > 0 ? 0 : 1, startTime);
+        if (fadeLeft > 0) {
+          // Fade-in starts at the clip start and completes fadeLeft seconds later.
+          gain.setValueCurveAtTime(FADE_IN_CURVE, startTime, fadeLeft);
         }
-        obj.start(obj.startTime, obj.offset, obj.duration);
-        if (obj.fadeRight > 0) {
-            var waveArrayBackwards = new Float32Array(19);
-            waveArrayBackwards[0] = 1;
-            waveArrayBackwards[1] = 0.9988;
-            waveArrayBackwards[2] = 0.9901;
-            waveArrayBackwards[3] = 0.9793;
-            waveArrayBackwards[4] = 0.9657;
-            waveArrayBackwards[5] = 0.9479;
-            waveArrayBackwards[6] = 0.9234;
-            waveArrayBackwards[7] = 0.8885;
-            waveArrayBackwards[8] = 0.8355;
-            waveArrayBackwards[9] = 0.7344;
-            waveArrayBackwards[10] = 0.5;
-            waveArrayBackwards[11] = 0.27615;
-            waveArrayBackwards[12] = 0.17249;
-            waveArrayBackwards[13] = 0.11741;
-            waveArrayBackwards[14] = 0.08227;
-            waveArrayBackwards[15] = .05813;
-            waveArrayBackwards[16] = 0.04022;
-            waveArrayBackwards[17] = 0.0268;
-            waveArrayBackwards[18] = 0.01594;
-            waveArrayBackwards[19] = 0.00724;
-            waveArrayBackwards[20] = 0.0;
-            obj.clipGain.gain.setValueCurveAtTime(waveArrayBackwards, obj.duration - obj.fadeRight, obj.duration);
+        if (fadeRight > 0) {
+          // Fade-out lands on 0 exactly at the clip end.
+          gain.setValueCurveAtTime(FADE_OUT_CURVE, endTime - fadeRight, fadeRight);
         }
+        obj.source.start(startTime, obj.offset, duration);
       });
 
       self.instruments.forEach(function(instrument) {
         instrument.trigger();
       });
-      // TODO: Move this back a bit:
-      self.ctx.startRendering().then(function(renderedBuffer) {
+
+      return self.ctx.startRendering().then(function(renderedBuffer) {
         var event = new CustomEvent(
           "offline-render-ready",
           {
-            detail: {message: renderedBuffer},
+            detail: {renderedBuffer: renderedBuffer, message: renderedBuffer},
             bubbles: true,
             cancelable: true
           }
         );
-        document.querySelector('audio').dispatchEvent(event);
-      })
-
-
+        // Deliver the result even when the page has no <audio> element:
+        // fall back to dispatching on document (it bubbles up to window).
+        if (typeof document !== 'undefined') {
+          var target = document.querySelector('audio') || document;
+          target.dispatchEvent(event);
+        }
+        return renderedBuffer;
+      });
     }
   };
 

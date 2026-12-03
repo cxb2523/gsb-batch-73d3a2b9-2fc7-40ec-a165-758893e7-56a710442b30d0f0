@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Comet chain check</title>
+		<style>
+			html,
+			body {
+				margin: 0;
+				padding: 16px;
+				background: #0b0e14;
+				color: #c8f7c5;
+				font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+				font-size: 13px;
+				line-height: 1.5;
+			}
+			#result {
+				font-size: 18px;
+				font-weight: bold;
+				margin: 0 0 12px;
+				color: #ffd166;
+			}
+			#log {
+				white-space: pre-wrap;
+				word-break: break-word;
+			}
+		</style>
+	</head>
+	<body>
+		<h1 id="result">RUNNING...</h1>
+		<pre id="log">starting real Web Audio chain checks…</pre>
+		<script type="module" src="./chain-check.mjs"></script>
+	</body>
+</html>

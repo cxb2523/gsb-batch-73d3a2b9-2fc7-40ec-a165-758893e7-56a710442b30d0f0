@@ -1,7 +1,10 @@
 class CometSynth {
-	constructor() {
+	constructor(options = {}) {
 		const t = this;
-		t.context = new window.AudioContext();
+		t.options = options;
+		// The AudioContext can be injected (e.g. by tests with a mock context).
+		// In the browser the default is the global window.AudioContext.
+		t.context = options.context || CometSynth.create_audio_context(options.AudioContext);
 		t.voices = new Map();
 		t.waves = new Map();
 		t.convolvers = new Map();
@@ -65,6 +68,32 @@ class CometSynth {
 		t.config(t.default_settings);
 	}
 
+	static create_audio_context(AudioContextCtor) {
+		const Ctor =
+			AudioContextCtor ||
+			(typeof window !== 'undefined' && window.AudioContext) ||
+			globalThis.AudioContext ||
+			globalThis.webkitAudioContext;
+		if (!Ctor) {
+			throw new Error('CometSynth: Web Audio AudioContext is not available in this environment');
+		}
+		return new Ctor();
+	}
+
+	// Builds the distortion transfer curve used by the "distorsion" waveshaper.
+	// Kept as a pure static helper so the curve is identical on every rebuild.
+	static make_distorsion_curve(amount = 50) {
+		const k = typeof amount === 'number' ? amount : 50;
+		const n_samples = 44100;
+		const curve = new Float32Array(n_samples);
+		const deg = Math.PI / 180;
+		for (let i = 0; i < n_samples; ++i) {
+			const x = (i * 2) / n_samples - 1;
+			curve[i] = ((3 + k) * x * 20 * deg) / (Math.PI + k * Math.abs(x));
+		}
+		return curve;
+	}
+
 	config(settings) {
 		const t = this;
 		Object.entries(settings).forEach(([category_key, category_settings]) => {
@@ -99,28 +128,11 @@ class CometSynth {
 			});
 		}
 
-		// WAVESHAPER
-		if (settings.waveshaper) {
-			if (t.settings.waveshaper.curve === 'none') {
-				t.nodes.compressor.connect(t.nodes.envelope);
-				t.nodes.waveshaper.disconnect();
-			} else if (t.settings.waveshaper.curve === 'distorsion') {
-				const make_distorsion_curve = (amount) => {
-					const k = typeof amount === 'number' ? amount : 50;
-					const n_samples = 44100;
-					const curve = new Float32Array(n_samples);
-					const deg = Math.PI / 180;
-					for (let i = 0; i < n_samples; ++i) {
-						const x = (i * 2) / n_samples - 1;
-						curve[i] = ((3 + k) * x * 20 * deg) / (Math.PI + k * Math.abs(x));
-					}
-					return curve;
-				};
-				t.nodes.waveshaper.curve = make_distorsion_curve(100);
-				t.nodes.waveshaper.oversample = t.settings.waveshaper.oversample;
-				t.nodes.compressor.connect(t.nodes.waveshaper);
-				t.nodes.waveshaper.connect(t.nodes.envelope);
-			}
+		// WAVESHAPER / CONVOLVER
+		// Both stages live in the same serial chain, so any change to either
+		// one rebuilds the whole chain through the single repeatable path below.
+		if (settings.waveshaper || settings.convolver) {
+			t.rebuild_chain();
 		}
 
 		// COMPRESSOR
@@ -138,18 +150,6 @@ class CometSynth {
 			t.nodes.envelope.gain.value = 1;
 		}
 
-		// CONVOLVER
-		if (settings.convolver) {
-			if (t.settings.convolver.type === 'none') {
-				t.nodes.envelope.connect(t.nodes.analyser);
-				t.nodes.convolver.disconnect();
-			} else if (t.convolvers.has(t.settings.convolver.type)) {
-				t.nodes.convolver.buffer = t.convolvers.get(t.settings.convolver.type);
-				t.nodes.envelope.connect(t.nodes.convolver);
-				t.nodes.convolver.connect(t.nodes.analyser);
-			}
-		}
-
 		// ANALYSER
 		if (settings.analyser) {
 			t.nodes.analyser.fftSize = t.settings.analyser.fftSize;
@@ -159,11 +159,79 @@ class CometSynth {
 		}
 	}
 
+	// The one and only effect-chain topology.
+	//
+	// Desired serial path (disabled stages are bypassed with a direct link):
+	//
+	//   compressor -> [waveshaper] -> envelope -> [convolver] -> analyser -> destination
+	//
+	// Every call first disconnects ALL outgoing connections of the chain nodes,
+	// then recreates exactly the edges required by the current settings. This is
+	// idempotent and repeatable: calling it N times yields the same graph.
+	// Voice nodes connect INTO the compressor, so tearing down the chain nodes'
+	// outgoing edges never touches a voice -> compressor connection.
+	rebuild_chain() {
+		const t = this;
+		const { compressor, waveshaper, envelope, convolver, analyser } = t.nodes;
+
+		// 1. Tear down the previous group of chain connections completely.
+		//    disconnect() with no arguments removes every outgoing connection of
+		//    the node (including stale bypass/effect links left by older code).
+		compressor.disconnect();
+		waveshaper.disconnect();
+		envelope.disconnect();
+		convolver.disconnect();
+
+		// 2. Waveshaper stage.
+		const waveshaper_settings = t.settings.waveshaper || {};
+		const waveshaper_active = waveshaper_settings.curve && waveshaper_settings.curve !== 'none';
+		if (waveshaper_active) {
+			if (waveshaper_settings.curve === 'distorsion') {
+				waveshaper.curve = CometSynth.make_distorsion_curve(100);
+			}
+			waveshaper.oversample = waveshaper_settings.oversample || 'none';
+			compressor.connect(waveshaper);
+			waveshaper.connect(envelope);
+		} else {
+			// none -> straight compressor -> envelope bypass.
+			waveshaper.curve = null;
+			waveshaper.oversample = 'none';
+			compressor.connect(envelope);
+		}
+
+		// 3. Convolver stage. Only wire the convolver in when the selected type
+		//    actually has a decoded buffer; otherwise stay on the dry bypass.
+		//    load_convolver() calls rebuild_chain() again once a late buffer lands.
+		const convolver_settings = t.settings.convolver || {};
+		const convolver_buffer =
+			convolver_settings.type && convolver_settings.type !== 'none'
+				? t.convolvers.get(convolver_settings.type)
+				: undefined;
+		if (convolver_buffer) {
+			convolver.buffer = convolver_buffer;
+			envelope.connect(convolver);
+			convolver.connect(analyser);
+		} else {
+			// none, or the chosen impulse response is still loading -> dry path.
+			convolver.buffer = null;
+			envelope.connect(analyser);
+		}
+	}
+
 	add_voice(voice_id, frequency, velocity, filter_frequency) {
 		const t = this;
+		const id = voice_id || `voice_${Date.now()}`;
+
+		// Recycle any previous voice with the same control id BEFORE creating the
+		// replacement. This guarantees a fast release/re-press (or a duplicated
+		// add_voice call) can never leave two overlapping oscillator groups.
+		if (t.voices.has(id)) {
+			t.remove_voice(id);
+		}
+
 		const settings = t.settings;
 		const voice = {
-			id: voice_id || Date.now()
+			id
 		};
 
 		// OSCILLATOR 1
@@ -222,11 +290,8 @@ class CometSynth {
 		voice.filter.connect(t.nodes.compressor);
 
 		// COLLECTION
-		if (t.voices.has(voice.id)) {
-			t.remove_voice(voice.id);
-		}
-		t.voices.set(voice.id, voice);
-		return voice.id;
+		t.voices.set(id, voice);
+		return id;
 	}
 
 	update_voice(voice_id, frequency, velocity, filter_frequency) {
@@ -252,22 +317,53 @@ class CometSynth {
 
 	remove_voice(voice_id) {
 		const t = this;
-		if (t.voices.has(voice_id)) {
-			const voice = t.voices.get(voice_id);
-			if (voice.osc1) {
-				voice.osc1.stop(0);
-				voice.osc1.disconnect();
-				voice.mix1.disconnect();
-			}
-			if (voice.osc2) {
-				voice.osc2.stop(0);
-				voice.osc2.disconnect();
-				voice.mix2.disconnect();
-			}
-			voice.velocity.disconnect();
-			voice.filter.disconnect();
-			t.voices.delete(voice_id);
+		const voice = t.voices.get(voice_id);
+		if (!voice) {
+			return false;
 		}
+
+		// Stop every source oscillator first (immediate stop; a source that was
+		// never started or already stopped must not make teardown throw).
+		const oscillators = [voice.osc1, voice.osc2].filter(Boolean);
+		for (const oscillator of oscillators) {
+			try {
+				oscillator.stop();
+			} catch (_) {
+				// The oscillator may already be stopped; teardown must continue.
+			}
+			try {
+				oscillator.disconnect();
+			} catch (_) {
+				// Already disconnected; nothing else to do.
+			}
+		}
+
+		// Disconnect every gain and filter node belonging to the voice, so no
+		// voice graph (mix gains, velocity gain, filter) can keep feeding the
+		// shared compressor after release.
+		const voice_nodes = [voice.mix1, voice.mix2, voice.velocity, voice.filter].filter(Boolean);
+		for (const node of voice_nodes) {
+			try {
+				node.disconnect();
+			} catch (_) {
+				// Already disconnected; nothing else to do.
+			}
+		}
+
+		t.voices.delete(voice_id);
+		return true;
+	}
+
+	// Stops and disconnects all voices (useful for page teardown / tests).
+	dispose() {
+		const t = this;
+		for (const voice_id of Array.from(t.voices.keys())) {
+			t.remove_voice(voice_id);
+		}
+		if (typeof t.context.close === 'function') {
+			return t.context.close();
+		}
+		return undefined;
 	}
 
 	load_wave(name, wave_table) {
@@ -282,6 +378,11 @@ class CometSynth {
 	load_convolver(name, buffer) {
 		const t = this;
 		t.convolvers.set(name, buffer);
+		// Impulse responses are fetched/decoded asynchronously and may land after
+		// the type was selected. Rebuild the chain; if `name` is still the
+		// current selection its buffer now exists and the convolver is wired in,
+		// otherwise the current topology is rebuilt unchanged.
+		t.rebuild_chain();
 	}
 }
 

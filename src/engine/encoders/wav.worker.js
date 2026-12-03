@@ -7,12 +7,18 @@ function defer() {
 	return new Promise(resolve => setTimeout(resolve, 0));
 }
 
+function abortedError() {
+	const e = new Error('WAV encoding task aborted');
+	e.name = 'AbortError';
+	return e;
+}
+
 const runningTasks = new Map();
 
 async function writeTaskBuffers(taskId, progressCallback) {
 	const task = runningTasks.get(taskId);
 	if (!task) {
-		throw new Error('WAV Encoder: unknown task ' + taskId);
+		throw abortedError();
 	}
 
 	const {
@@ -35,9 +41,7 @@ async function writeTaskBuffers(taskId, progressCallback) {
 
 			await defer();
 			if (!runningTasks.has(taskId)) {
-				const e = new Error('WAV encoding task aborted');
-				e.name = 'AbortError';
-				throw e;
+				throw abortedError();
 			}
 		}
 		queuedChunks.shift();
@@ -47,7 +51,7 @@ async function writeTaskBuffers(taskId, progressCallback) {
 async function finishTask(taskId) {
 	const task = runningTasks.get(taskId);
 	if (!task) {
-		throw new Error('WAV Encoder: unknown task ' + taskId);
+		throw abortedError();
 	}
 	// todo: write metadata (if any)
 	const {
@@ -57,6 +61,11 @@ async function finishTask(taskId) {
 	} = task;
 
 	await Promise.all(writeOperations);
+
+	// an abort may have landed while the write operations were draining
+	if (!runningTasks.has(taskId)) {
+		throw abortedError();
+	}
 
 	// todo: save metadata
 
@@ -71,12 +80,22 @@ self.addEventListener('message', async event => {
 	} = event.data;
 
 	if (command === 'abort') {
+		// removing the task stops any in-progress chunk encoding at its
+		// next defer point and prevents further output from being produced
 		runningTasks.delete(taskId);
 		return;
 	}
 
 	let task = runningTasks.get(taskId);
 	if (!task) {
+		// only the initial options message may create a task; any other
+		// message (chunks/close) for an unknown task is stale, e.g. it
+		// crossed an abort on the event queue, so drop it instead of
+		// reviving an aborted task
+		if (command === 'close' || event.data.chunks) {
+			return;
+		}
+
 		const {
 			channels = 2,
 			sampleRate = 44100,
@@ -135,8 +154,16 @@ self.addEventListener('message', async event => {
 	}
 
 	if (command === 'close') {
+		if (!runningTasks.has(taskId)) {
+			// aborted before/while closing; do not produce a blob
+			return;
+		}
 		try {
 			const blob = await finishTask(taskId);
+			if (!runningTasks.has(taskId)) {
+				// aborted while finishing; discard the result
+				return;
+			}
 			self.postMessage({
 				blob,
 				taskId

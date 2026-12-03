@@ -209,6 +209,7 @@ const Def = class ExportAudioDialog extends React.Component {
 
 		let error = '';
 		let result = null;
+		let cancelled = false;
 		try {
 			const encodedBlob = await engine.start();
 			if (encodedBlob) {
@@ -221,8 +222,12 @@ const Def = class ExportAudioDialog extends React.Component {
 				}
 			}
 		} catch (e) {
-			// todo: report error to analytics
-			if (e.name !== 'AbortError') {
+			if (e.name === 'AbortError') {
+				// user cancelled: stay in the dialog so another export can
+				// be started immediately, and never save a partial result
+				cancelled = true;
+			} else {
+				// todo: report error to analytics
 				console.error('Error exporting audio', e, e.stack);
 				error = 'Failed to export audio';
 			}
@@ -231,7 +236,9 @@ const Def = class ExportAudioDialog extends React.Component {
 		engine.destroy();
 		this.finish(error);
 
-		if (!error && this.props.onClose) {
+		// only a successful export dismisses the dialog; a cancellation leaves
+		// it open and reset so the user can export again right away
+		if (!cancelled && !error && this.props.onClose) {
 			this.props.onClose(result);
 		}
 	}
@@ -410,7 +417,7 @@ const Def = class ExportAudioDialog extends React.Component {
 
 		return <Dialog
 			open={open !== false}
-			onClose={this.close}
+			onClose={this.cancel}
 			keepMounted={true}
 			disableBackdropClick={exporting}
 			classes={{

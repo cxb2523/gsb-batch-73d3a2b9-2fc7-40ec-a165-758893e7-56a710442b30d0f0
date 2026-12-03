@@ -5,6 +5,7 @@ import encodeWav from './encoders/wav';
 import EncodeMp3Task from './encoders/mp3';
 import eventEmitter from 'event-emitter';
 import allOff from 'event-emitter/all-off';
+import AbortError from '../util/AbortError';
 // import normalizeSpaces from '../util/normalizeSpaces';
 
 const OfflineAudioContext = window.OfflineAudioContext || StandardizedOfflineAudioContext;
@@ -57,6 +58,10 @@ export default function ExportEngine(project, options = {}) {
 	let engine = null;
 	let encoder = null;
 	let abortController = null;
+	// tracks cancellation even when AbortController is unavailable
+	let aborted = false;
+	let abortReject = null;
+	let signalHandler = null;
 
 	function log(action) {
 		console.log('export', action, {
@@ -68,8 +73,57 @@ export default function ExportEngine(project, options = {}) {
 		}, action);
 	}
 
-	this.start = async () => {
+	function makeAbortError() {
+		return new AbortError('Audio export aborted');
+	}
+
+	function createAbortPromise() {
+		return new Promise((resolve, reject) => {
+			abortReject = reject;
+		});
+	}
+
+	/*
+	Tear down everything created by an export. Safe to call any number of
+	times and from either start()'s finally block or abort().
+	*/
+	function cleanUp() {
 		if (engine) {
+			engine.destroy();
+			engine = null;
+		}
+
+		if (context) {
+			// release the offline context; if a render is still running,
+			// this cancels it and the rendering promise rejects on its own
+			if (typeof context.close === 'function') {
+				try {
+					const closed = context.close();
+					if (closed && typeof closed.catch === 'function') {
+						closed.catch(() => {});
+					}
+				} catch (e) {}
+			}
+			context = null;
+		}
+
+		if (encoder) {
+			encoder.abort();
+			encoder = null;
+		}
+
+		if (abortController) {
+			if (signalHandler && abortController.signal) {
+				abortController.signal.removeEventListener('abort', signalHandler);
+			}
+			abortController.abort();
+			abortController = null;
+		}
+		signalHandler = null;
+	}
+
+	this.start = async () => {
+		if (exporting) {
 			throw new Error('Already rendering audio for export');
 		}
 
@@ -77,10 +131,28 @@ export default function ExportEngine(project, options = {}) {
 		currentTaskId = taskId;
 		exporting = true;
 		progress = 0;
+		aborted = false;
+		abortReject = null;
 
 		log('save');
 		abortController = window.AbortController && new AbortController();
 		const abortSignal = abortController && abortController.signal;
+		const abortPromise = createAbortPromise();
+		// never leave an unhandled rejection if start() is abandoned
+		abortPromise.catch(() => {});
+		if (abortSignal) {
+			if (abortSignal.aborted) {
+				aborted = true;
+			} else {
+				signalHandler = () => {
+					aborted = true;
+					if (abortReject) {
+						abortReject(makeAbortError());
+					}
+				};
+				abortSignal.addEventListener('abort', signalHandler);
+			}
+		}
 
 		// const comments = (state.tracks || []).map(track => {
 		// 	const {intensityField} = track;
@@ -112,100 +184,146 @@ export default function ExportEngine(project, options = {}) {
 			throw new Error('Unsupported audio export format: ' + format);
 		}
 
-		encoder = new Encoder(meta, {
-			channels: channelCount,
-			bitRate,
-			sampleRate
-		}, p => {
-			progress = Math.max(progress, p / duration);
-			me.emit('progress', progress);
-		}, abortSignal);
+		try {
+			if (aborted) {
+				throw makeAbortError();
+			}
 
-		encoder.start();
-
-		const numChunks = Math.ceil(duration / EXPORT_CHUNK_LENGTH);
-		for (let chunkIndex = 0; chunkIndex < numChunks; chunkIndex++) {
-			const chunkStartTime = chunkIndex * EXPORT_CHUNK_LENGTH;
-			const chunkEndTime = Math.min(duration, chunkStartTime + EXPORT_CHUNK_LENGTH);
-			const chunkDuration = chunkEndTime - chunkStartTime;
-
-			context = new OfflineAudioContext({
-				numberOfChannels: channelCount,
-				length: sampleRate * chunkDuration,
+			encoder = new Encoder(meta, {
+				channels: channelCount,
+				bitRate,
 				sampleRate
-			});
+			}, p => {
+				// ignore progress reported after cancellation
+				if (aborted || currentTaskId !== taskId) {
+					return;
+				}
+				progress = Math.max(progress, p / duration);
+				me.emit('progress', progress);
+			}, abortSignal);
 
-			const { destination } = context;
-			engine = new AudioEngine({
-				destination,
-				channelMode
-			});
-			engine.setProject(project);
-			engine.currentTime = chunkStartTime;
-			engine.maxDuration = chunkStartTime + chunkDuration;
+			encoder.start();
 
-			const playPromise = engine.play();
+			const numChunks = Math.ceil(duration / EXPORT_CHUNK_LENGTH);
+			for (let chunkIndex = 0; chunkIndex < numChunks; chunkIndex++) {
+				if (aborted || currentTaskId !== taskId) {
+					throw makeAbortError();
+				}
 
-			await playPromise;
+				const chunkStartTime = chunkIndex * EXPORT_CHUNK_LENGTH;
+				const chunkEndTime = Math.min(duration, chunkStartTime + EXPORT_CHUNK_LENGTH);
+				const chunkDuration = chunkEndTime - chunkStartTime;
 
-			// debugger;
-			const savedBuffer = await context.startRendering();
-			console.log('done rendering chunk export', chunkIndex, {savedBuffer});
-			encoder.write(savedBuffer);
+				context = new OfflineAudioContext({
+					numberOfChannels: channelCount,
+					length: sampleRate * chunkDuration,
+					sampleRate
+				});
 
-			if (!engine) {
-				// aborted
-				return null;
+				const { destination } = context;
+				engine = new AudioEngine({
+					destination,
+					channelMode
+				});
+				engine.setProject(project);
+				engine.currentTime = chunkStartTime;
+				engine.maxDuration = chunkStartTime + chunkDuration;
+
+				// rejecting here (e.g. engine.destroy() on abort) surfaces as
+				// an AbortError; any other failure keeps its original error
+				await Promise.race([
+					engine.play(),
+					abortPromise
+				]);
+
+				if (aborted || currentTaskId !== taskId) {
+					throw makeAbortError();
+				}
+
+				/*
+				Race the offline render against cancellation. A render that
+				finishes after abort is swallowed here so its buffer can never
+				be encoded or saved, and a render that rejects gets a no-op
+				handler so it can't become an unhandled rejection.
+				*/
+				const renderPromise = context.startRendering();
+				renderPromise.catch(() => {});
+				const savedBuffer = await Promise.race([
+					renderPromise,
+					abortPromise
+				]);
+
+				if (aborted || currentTaskId !== taskId) {
+					throw makeAbortError();
+				}
+
+				console.log('done rendering chunk export', chunkIndex, {savedBuffer});
+				encoder.write(savedBuffer);
+
+				engine.destroy();
+				engine = null;
+				context = null;
 			}
 
-			engine.destroy();
-
-			if (currentTaskId !== taskId) {
-				// aborted and started new task
-				return null;
+			if (aborted || currentTaskId !== taskId) {
+				throw makeAbortError();
 			}
+
+			// encoding queue drain / close may still be in flight when the
+			// user cancels; close() must reject with an AbortError in that case
+			const encodedBlob = await Promise.race([
+				encoder.close(),
+				abortPromise
+			]);
+
+			if (aborted || currentTaskId !== taskId || !encodedBlob) {
+				throw makeAbortError();
+			}
+
+			log('complete');
+
+			exporting = false;
+			progress = 1;
+			// normal completion: nothing left to clean up
+			engine = null;
+			context = null;
+			encoder = null;
+			abortController = null;
+			currentTaskId = 0;
+			this.emit('finish');
+
+			return encodedBlob;
+		} catch (error) {
+			if (aborted || currentTaskId !== taskId || error && error.name === 'AbortError') {
+				throw makeAbortError();
+			}
+			throw error;
+		} finally {
+			cleanUp();
+			abortReject = null;
+			exporting = false;
 		}
-
-
-		if (currentTaskId !== taskId) {
-			// aborted and started new task
-			return null;
-		}
-		engine = null;
-		abortController = null;
-
-		const encodedBlob = await encoder.close();
-
-		log('complete');
-
-		// todo: allow specifying filename?
-		exporting = false;
-		progress = 1;
-		this.emit('finish');
-
-		return encodedBlob;
 	};
 
 	this.abort = () => {
-		if (engine) {
-			engine.destroy();
-			engine = null;
-		}
-
-		if (abortController) {
-			abortController.abort();
-			abortController = null;
-		}
-
-		if (encoder) {
-			encoder.abort();
-			encoder = null;
-		}
-
-		const aborted = !!exporting;
+		const wasExporting = exporting;
+		aborted = true;
 		currentTaskId = 0;
 		exporting = false;
-		if (aborted) {
+
+		// reject start()'s pending race as early as possible
+		if (abortReject) {
+			abortReject(makeAbortError());
+			abortReject = null;
+		}
+
+		// destroy the active render engine, cancel any offline render and
+		// tear down the encoder (including worker tasks)
+		cleanUp();
+
+		if (wasExporting) {
+			// no further progress events may be emitted for this export
+			progress = 0;
 			log('abort');
 			this.emit('abort');
 		}

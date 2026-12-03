@@ -1,4 +1,5 @@
 import Worker from '!worker-loader!./wav.worker.js';
+import AbortError from '../../util/AbortError';
 
 let nextTaskId = 0;
 let worker = null;
@@ -11,6 +12,10 @@ function cleanUp() {
 	}
 }
 
+function scheduleCleanUp() {
+	setTimeout(cleanUp, 5000);
+}
+
 function receiveMessage(event) {
 	const {
 		taskId,
@@ -20,13 +25,20 @@ function receiveMessage(event) {
 
 	const task = pendingTasks.get(taskId);
 
+	// message for a task that was aborted and removed; ignore it
+	if (!task) {
+		scheduleCleanUp();
+		return;
+	}
+
 	if (error) {
-		pendingTasks.delete(taskId);
-		setTimeout(cleanUp, 5000);
+		task.error = error;
+		// if close() is already waiting, fail it; otherwise the error is
+		// delivered when/if close() is called
 		if (task.reject) {
+			pendingTasks.delete(taskId);
+			scheduleCleanUp();
 			task.reject(error);
-		} else {
-			throw new Error(error);
 		}
 		return;
 	}
@@ -38,9 +50,11 @@ function receiveMessage(event) {
 
 	if (blob) {
 		// finished
-		task.resolve(blob);
+		if (task.resolve) {
+			task.resolve(blob);
+		}
 		pendingTasks.delete(taskId);
-		setTimeout(cleanUp, 5000);
+		scheduleCleanUp();
 	}
 }
 
@@ -52,6 +66,7 @@ export default function EncodeWavTask(meta, options, onProgress, abortSignal) {
 
 	let encodePromise = null;
 	let closed = false;
+	let taskAborted = false;
 	const taskId = nextTaskId++;
 	const queuedChunks = [];
 	const task = {
@@ -63,7 +78,7 @@ export default function EncodeWavTask(meta, options, onProgress, abortSignal) {
 	pendingTasks.set(taskId, task);
 
 	function flushChunks() {
-		if (!worker) {
+		if (!worker || taskAborted) {
 			return;
 		}
 		const chunks = [];
@@ -79,7 +94,19 @@ export default function EncodeWavTask(meta, options, onProgress, abortSignal) {
 		}
 	}
 
+	function makeAbortPromise() {
+		const abortedPromise = Promise.reject(new AbortError('WAV encoding task aborted'));
+		// never surface as an unhandled rejection when the caller has
+		// abandoned the export; callers may still await/catch it
+		abortedPromise.catch(() => {});
+		return abortedPromise;
+	}
+
 	this.start = () => {
+		if (taskAborted || !worker) {
+			return;
+		}
+
 		// send at least enough to write header
 		worker.postMessage({
 			...options,
@@ -88,15 +115,20 @@ export default function EncodeWavTask(meta, options, onProgress, abortSignal) {
 		});
 
 		if (abortSignal) {
-			abortSignal.addEventListener('abort', this.abort);
+			if (abortSignal.aborted) {
+				this.abort();
+			} else {
+				abortSignal.addEventListener('abort', this.abort);
+			}
 		}
 
 		flushChunks();
 	};
 
 	this.write = buffer => {
-		if (closed) {
-			throw new Error('Attempting to write to closed encode task');
+		// writing after abort or close must not throw an uncaught exception
+		if (taskAborted || closed) {
+			return;
 		}
 
 		const channels = [];
@@ -110,6 +142,15 @@ export default function EncodeWavTask(meta, options, onProgress, abortSignal) {
 
 	this.close = () => {
 		closed = true;
+
+		// after abort, return a stable rejecting promise instead of throwing
+		if (taskAborted) {
+			if (!encodePromise) {
+				encodePromise = makeAbortPromise();
+			}
+			return encodePromise;
+		}
+
 		if (encodePromise) {
 			return encodePromise;
 		}
@@ -117,21 +158,64 @@ export default function EncodeWavTask(meta, options, onProgress, abortSignal) {
 			task.resolve = resolve;
 			task.reject = reject;
 
-			worker.postMessage({
-				taskId,
-				command: 'close'
-			});
+			if (task.error) {
+				pendingTasks.delete(taskId);
+				scheduleCleanUp();
+				reject(task.error);
+				return;
+			}
+
+			if (worker) {
+				worker.postMessage({
+					taskId,
+					command: 'close'
+				});
+			} else {
+				pendingTasks.delete(taskId);
+				reject(new Error('WAV encoder worker is unavailable'));
+			}
 		});
+		// guard against an unhandled rejection if the caller abandoned close()
+		encodePromise.catch(() => {});
 		return encodePromise;
 	};
 
 	this.abort = () => {
-		if (pendingTasks.has(taskId) && worker) {
-			worker.postMessage({
-				taskId,
-				command: 'abort'
-			});
-			setTimeout(cleanUp, 5000);
+		if (taskAborted) {
+			return;
+		}
+		taskAborted = true;
+		closed = true;
+		queuedChunks.length = 0;
+
+		if (abortSignal) {
+			abortSignal.removeEventListener('abort', this.abort);
+		}
+
+		// remove from pendingTasks so worker idle cleanup is not blocked
+		if (pendingTasks.has(taskId)) {
+			pendingTasks.delete(taskId);
+			scheduleCleanUp();
+		}
+
+		// reject a waiting close() promise so nothing hangs on abort;
+		// otherwise prepare one for a close() that comes later
+		if (task.reject) {
+			task.reject(new AbortError('WAV encoding task aborted'));
+			task.resolve = null;
+			task.reject = null;
+		} else if (!encodePromise) {
+			encodePromise = makeAbortPromise();
+		}
+
+		// tell the worker to stop encoding this task
+		if (worker) {
+			try {
+				worker.postMessage({
+					taskId,
+					command: 'abort'
+				});
+			} catch (e) {}
 		}
 	};
 }

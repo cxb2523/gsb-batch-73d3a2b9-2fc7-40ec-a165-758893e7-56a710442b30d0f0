@@ -6,11 +6,13 @@ import { initialAudioData } from './util/audio';
 import { Recorder } from './audio/recorder';
 import { SketchPainter } from './painters/sketchPainter';
 import { DataProcessor } from './audio/dataProcessor';
+import { RecordingStateMachine, RecordingView } from './record/recordingStateMachine';
 
 import { RecordButton } from './gui/buttons/recordButton';
 import { DownloadButton } from './gui/buttons/download';
 import { CancelButton } from './gui/buttons/cancelButton';
 import { StopButton } from './gui/buttons/stopButton';
+import { Button } from './gui/buttons/button';
 import { GuiManager } from './gui/guiManager';
 import { mediaRecorderSupported, audioSupported, getUserMediaSupported, logEvent }
     from './util/env';
@@ -22,24 +24,18 @@ let painter: SketchPainter;
 let recorder: Recorder;
 
 let guiManager: GuiManager;
-let buttons: {
-    record?: RecordButton,
-    stop?: StopButton,
-    cancel?: CancelButton,
-    download?: DownloadButton
-};
+let machine: RecordingStateMachine;
 
 window.onload = init;
 
 
 function init() {
-    if (isWeixin()) {
+    const weixin = isWeixin();
+
+    if (weixin) {
         const hint = document.getElementById('hint');
         hint.innerHTML = '右上角在 Safari 中打开';
         hint.style.display = 'block';
-    }
-    else {
-        initGUI();
     }
 
     logEvent('env', 'recorder', mediaRecorderSupported());
@@ -57,8 +53,11 @@ function init() {
         video: false
     })
         .then(stream => {
-            // Not record yet, just for permission
+            // Not record yet, just for permission; release the probe stream.
             stream.getTracks().forEach(track => track.stop());
+        })
+        .catch(() => {
+            // Permission probe failure is handled when the user starts.
         });
 
     const svg = document.getElementById('main-svg') as any;
@@ -71,7 +70,13 @@ function init() {
 
     reset();
 
+    // One reusable Recorder for the whole page; every start() opens a new
+    // internal session and cancel/stop return it to an idle state.
     recorder = new Recorder();
+
+    if (!weixin) {
+        initGUI();
+    }
 }
 
 function reset() {
@@ -80,8 +85,6 @@ function reset() {
 }
 
 function initGUI() {
-    buttons = {};
-
     const svg = document.getElementById('gui') as any;
 
     if (window.innerWidth < 400) {
@@ -90,81 +93,93 @@ function initGUI() {
 
     guiManager = new GuiManager(svg);
 
-    buttons.record = new RecordButton(svg, guiManager.rc);
-    buttons.record.onclick(recordStart);
-    guiManager.addButton(buttons.record);
+    // Each button class is instantiated at most once; the state machine
+    // reconciles their visibility/order declaratively through GuiManager.
+    const buttons: {
+        record?: RecordButton,
+        stop?: StopButton,
+        cancel?: CancelButton,
+        download?: DownloadButton
+    } = {};
 
-    function recordStart() {
-        logEvent('record', 'start');
-        painter.paintLoading();
+    function ensureRecordButton(): RecordButton {
+        if (!buttons.record) {
+            buttons.record = new RecordButton(svg, guiManager.rc);
+            buttons.record.onclick(() => {
+                void machine.start();
+            });
+        }
+        return buttons.record;
+    }
 
+    function ensureStopButton(): StopButton {
         if (!buttons.stop) {
             buttons.stop = new StopButton(svg, guiManager.rc);
-            buttons.stop.onclick(recordStop);
+            buttons.stop.onclick(() => {
+                machine.stop();
+            });
         }
+        return buttons.stop;
+    }
 
+    function ensureCancelButton(): CancelButton {
         if (!buttons.cancel) {
             buttons.cancel = new CancelButton(svg, guiManager.rc);
-            buttons.cancel.onclick(recordCancel);
+            buttons.cancel.onclick(() => {
+                void machine.cancel();
+            });
         }
+        return buttons.cancel;
+    }
 
-        guiManager.addButton(buttons.stop);
-        guiManager.addButton(buttons.cancel);
-        guiManager.removeButton(buttons.record);
-        guiManager.removeButton(buttons.download);
-
-        recorder.start()
-            .catch(err => {
-                console.log(err);
-                reset();
+    function ensureDownloadButton(): DownloadButton {
+        if (!buttons.download) {
+            buttons.download = new DownloadButton(svg, guiManager.rc);
+            buttons.download.onclick(() => {
+                machine.download();
             });
+        }
+        return buttons.download;
     }
 
-    function recordStop() {
-        logEvent('record', 'stop');
-        recorder.stop()
-            .then(() => {
-                return dataProcessor.fromRecord(recorder);
-            })
-            .then(data => {
-                const displayData = dataProcessor
-                    .getDisplayTimeDomainData(data, 64);
-                painter.paint(displayData, '点击修改文字');
+    // Adapt the concrete SVG painter + button group to the framework-free
+    // state machine view contract.
+    const view: RecordingView = {
+        showInitial() {
+            reset();
+        },
+        showLoading() {
+            painter.paintLoading();
+        },
+        showWaveform(data: number[], text: string) {
+            painter.paint(data, text);
+        },
+        setButtons(visibility) {
+            const next: Button[] = [];
+            if (visibility.record) {
+                next.push(ensureRecordButton());
+            }
+            if (visibility.stop) {
+                next.push(ensureStopButton());
+            }
+            if (visibility.cancel) {
+                next.push(ensureCancelButton());
+            }
+            if (visibility.download) {
+                next.push(ensureDownloadButton());
+            }
+            guiManager.setButtons(next);
+        },
+        exportImage() {
+            // Preserve the original export/analytics flow.
+            logEvent('action', 'download');
+            painter.exportImage();
+        }
+    };
 
-                if (!buttons.download) {
-                    buttons.download = new DownloadButton(svg, guiManager.rc);
-                    buttons.download.onclick(downloadImage);
-                }
-                guiManager.addButton(buttons.download);
-            })
-            .catch(err => {
-                console.log(err);
-                reset();
-            });
-
-        resetButtons();
-    }
-
-    function recordCancel() {
-        logEvent('record', 'cancel');
-        reset();
-        resetButtons();
-        recorder.stop()
-            .catch(err => {
-                console.log(err);
-                reset();
-            });
-    }
-
-    function resetButtons() {
-        guiManager.removeButton(buttons.cancel);
-        guiManager.removeButton(buttons.stop);
-        guiManager.removeButton(buttons.download);
-        guiManager.addButton(buttons.record);
-    }
-
-    function downloadImage() {
-        logEvent('action', 'download');
-        painter.exportImage();
-    }
+    machine = new RecordingStateMachine({
+        recorder,
+        dataProcessor,
+        view
+    });
 }

@@ -6,7 +6,8 @@
         "sourceMap": true,
         "outDir": "dist",
         "lib": ["es2016", "dom"],
-        "moduleResolution": "node"
+        "moduleResolution": "node",
+        "types": []
     },
     "include": [
         "src/**/*"

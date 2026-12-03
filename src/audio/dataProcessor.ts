@@ -4,25 +4,40 @@ import { getAudioContext, logEvent } from '../util/env';
 
 export class DataProcessor {
 
-    recorder: Recorder;
+    /**
+     * Recorder bound to the CURRENT recording session.  The page state
+     * machine attaches the live Recorder when a session starts and clears
+     * it when the session finishes, is cancelled or fails, so a stopped
+     * recorder can never be reused through this reference.
+     */
+    recorder: Recorder | null;
 
     constructor() {
         this.recorder = null;
     }
 
+    /** Bind the recorder that owns the active session. */
+    attachRecorder(recorder: Recorder): void {
+        this.recorder = recorder;
+    }
 
-    fromRecord(recorder: Recorder): Promise<Float32Array> {
-        return new Promise((resolve, reject) => {
-            const fileReader = new FileReader();
-            fileReader.onloadend = () => {
-                resolve(fileReader.result);
-            };
-            fileReader.onerror = err => {
-                logEvent('error', 'fromRecord', JSON.stringify(err));
-                reject(err);
-            }
-            fileReader.readAsArrayBuffer(recorder.getData());
-        })
+    /** Drop the recorder reference after the session is over. */
+    detachRecorder(): void {
+        this.recorder = null;
+    }
+
+    /** Alias used by the recording flow to make the cleanup explicit. */
+    clearRecorder(): void {
+        this.recorder = null;
+    }
+
+    fromRecord(recorder?: Recorder): Promise<Float32Array> {
+        const target = recorder || this.recorder;
+        if (!target) {
+            return Promise.reject(new Error('No recorder is attached to DataProcessor.'));
+        }
+
+        return this.readBlobAsArrayBuffer(target.getData())
             .then(arrayBuffer => {
                 return this.fromArrayBuffer(arrayBuffer as ArrayBuffer);
             });
@@ -63,17 +78,56 @@ export class DataProcessor {
         });
     }
 
-    recordStart() {
-        if (!this.recorder) {
-            this.recorder = new Recorder();
-            this.recorder.start();
-        }
+    protected readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+        return new Promise((resolve, reject) => {
+            const fileReader = new FileReader();
+            fileReader.onloadend = () => {
+                resolve(fileReader.result as ArrayBuffer);
+            };
+            fileReader.onerror = err => {
+                logEvent('error', 'readBlob', JSON.stringify(err));
+                reject(err);
+            };
+            fileReader.readAsArrayBuffer(blob);
+        });
     }
 
-    recordStop() {
-        if (this.recorder) {
-            this.recorder.stop();
+    /**
+     * Legacy self-contained recording entry point: creates a fresh Recorder
+     * only when none is bound, so a stopped instance is never reused.
+     */
+    recordStart(): Promise<void> {
+        if (!this.recorder) {
+            this.recorder = new Recorder();
         }
+        return this.recorder.start();
+    }
+
+    /** Stop the bound recorder and release the reference afterwards. */
+    recordStop(): Promise<Blob | void> {
+        const recorder = this.recorder;
+        if (!recorder) {
+            return Promise.resolve();
+        }
+        return recorder.stop().then(blob => {
+            if (this.recorder === recorder) {
+                this.recorder = null;
+            }
+            return blob;
+        });
+    }
+
+    /** Cancel the bound recorder (discard data) and release the reference. */
+    recordCancel(): Promise<void> {
+        const recorder = this.recorder;
+        if (!recorder) {
+            return Promise.resolve();
+        }
+        return recorder.cancel().then(() => {
+            if (this.recorder === recorder) {
+                this.recorder = null;
+            }
+        });
     }
 
     getDisplayTimeDomainData(data: Float32Array, barCnt: number): number[] {

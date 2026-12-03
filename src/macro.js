@@ -123,3 +123,31 @@ function getCurrentMacroNamespace() {
 function resetMacro() {
     _currentMacro = [];
 }
+
+/**
+* internal helper: how many macros are currently being recorded.
+* paired with _abortMacrosToDepth() it lets a caller roll back any
+* macros left open when node creation throws inside begin()/end().
+* @returns {Number}
+* @private
+*/
+cracked._getMacroDepth = function () {
+    return _currentMacro.length;
+};
+
+/**
+* internal helper: pops open macros until the recording stack is back
+* to the depth supplied (captured beforehand with _getMacroDepth()).
+* unlike end() it does not require the macros to have finished, so it
+* can recover a macro whose contents failed partway through creation.
+* @param {Number} depth stack depth to restore
+* @returns {cracked}
+* @private
+*/
+cracked._abortMacrosToDepth = function (depth) {
+    depth = __.isNum(depth) ? depth : 0;
+    while (_currentMacro.length > depth) {
+        _currentMacro.pop();
+    }
+    return cracked;
+};

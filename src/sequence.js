@@ -19,7 +19,11 @@ var _isLoopRunning = false,
     _loopListeners = [],
     _loopTimeToNextStep = 0,
     _loopTolerance = 0.30,
-    _timerWorker = null;     // The Web Worker used to fire timer messages
+    _timerWorker = null,     // The Web Worker used to fire timer messages
+    //stack of grid states saved with loop("save_grid") so they can be
+    //restored in order with loop("restore_grid"), regardless of whether
+    //the loop is running.
+    _gridStateStack = [];
 
 /**
  * main method for loop
@@ -56,6 +60,10 @@ cracked.loop = function () {
             resetLoop();
         } else if (arguments[0] === "toggle_grid") {
             toggleGrid();
+        } else if (arguments[0] === "save_grid") {
+            saveGridState();
+        } else if (arguments[0] === "restore_grid") {
+            restoreGridState();
         } else if (arguments.length === 3 && __.isObj(arguments[0]) && __.isFun(arguments[1])  && __.isArr(arguments[2])) {
             //configure loop with options
             //set data & callback
@@ -84,6 +92,37 @@ cracked.loop = function () {
 function toggleGrid() {
     if (_isLoopRunning) {
         _ignoreGrid = !_ignoreGrid;
+    }
+}
+
+/**
+* Saves the current grid state on a stack and turns the grid off
+* (i.e. ignores the loop grid) so node creation can be scheduled
+* immediately. Unlike toggleGrid() this works whether or not the
+* loop is currently running and is always balanced by a matching
+* restoreGridState() call.
+* @private
+*/
+function saveGridState() {
+    _gridStateStack.push(_ignoreGrid);
+    _ignoreGrid = true;
+}
+
+/**
+* Restores the grid state most recently saved with saveGridState().
+* Pops the stack; if every save has a matching restore the grid is
+* returned to exactly the state it had before the save, regardless
+* of whether the loop is running. Falls back to the loop's default
+* state if an unmatched restore occurs.
+* @private
+*/
+function restoreGridState() {
+    if (_gridStateStack.length) {
+        _ignoreGrid = _gridStateStack.pop();
+    } else {
+        //no saved state: fall back to the default for the current
+        //loop state instead of leaving the grid stuck
+        _ignoreGrid = !_isLoopRunning;
     }
 }
 
@@ -141,6 +180,7 @@ function resetLoop() {
     _loopCount = 0;
     _isLoopRunning = false;
     _loopTimeToNextStep = 0;
+    _gridStateStack = [];
 }
 
 /**

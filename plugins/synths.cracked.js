@@ -243,21 +243,37 @@ cracked.polysynth = function (params) {
             var freq = __.pitch2freq(note_number);
             var vel = __.isNum(args.velocity) ? args.velocity/127 : 0.5;
             var env = args.envelope || [0.01,0.1,0.5];
-            var instance_id = note_number+"_"+Date.now();
+            //unique instance id for every trigger. the uuid suffix means
+            //retriggering the same pitch within a single millisecond can
+            //never collide with a voice that is still being torn down
+            var instance_id = note_number+"_"+Date.now()+"_"+generateUUID();
 
             //loop thru selected nodes, filtering on the type polysynth
             cracked.each("polysynth", function (el, index, arr) {
 
                 //get the settings that were stored when the object was created
-                var voices = el.getParams().settings.active_voices;
                 var settings = el.getParams().settings;
+                var voices = settings.active_voices;
 
-                //if not currently active
-                if(!voices[note_number]) {
+                //if a voice for this pitch is still active (no noteOff yet),
+                //release it first so the new voice is the only instance for
+                //this pitch and the delayed removal can never reach the new one
+                if (voices[note_number]) {
+                    releaseVoice(el, voices[note_number], 0.1);
+                    delete voices[note_number];
+                }
 
-                    //ignore the grid while we're creating the voice
-                    __.loop("toggle_grid");
-
+                //suspend grid scheduling while we're creating the voice.
+                //save_grid/restore_grid are balanced and work whether or not
+                //the loop is running; the finally block guarantees the grid
+                //is restored even if node creation throws
+                __.loop("save_grid");
+                //snapshot the macro stack and the nodes that already exist
+                //so a failure can roll back any begin()/end() left open and
+                //remove only the partial nodes this attempt created
+                var macroDepth = cracked._getMacroDepth();
+                var nodesBefore = __.find("*").slice();
+                try {
                     //create a new voice
                     __().lfo({
                             type:settings.lfo_type,
@@ -286,18 +302,32 @@ cracked.polysynth = function (params) {
                             class:instance_id+"_class",
                             gain:vel
                         }).connect(el);
-
-                    //flip it back before we start it up
-                    __.loop("toggle_grid");
-
-                    //start it up
-                    cracked.exec("start", [], __.find("."+instance_id+"_class"));
-                    //trigger the envelope
-                    cracked.exec("adsr", ["trigger", env], __.find("#"+instance_id+"_adsr"));
-
-                    voices[note_number]=instance_id;
+                } catch (creationError) {
+                    //the failure can happen inside a begin()/end() macro
+                    //(lfo/adsr), leaving the macro stack open; pop any
+                    //macros this attempt added so find() works normally again
+                    cracked._abortMacrosToDepth(macroDepth);
+                    //clean up the partial node set, leaving all pre-existing
+                    //nodes (e.g. the polysynth container) untouched
+                    var partialNodes = __.find("*").filter(function (uuid) {
+                        return nodesBefore.indexOf(uuid) === -1;
+                    });
+                    if (partialNodes.length) {
+                        cracked.exec("remove", [0], partialNodes);
+                    }
+                    throw creationError;
+                } finally {
+                    //flip the grid back to exactly the state it had before
+                    __.loop("restore_grid");
                 }
 
+                //start it up
+                cracked.exec("start", [], __.find("."+instance_id+"_class"));
+                //trigger the envelope
+                cracked.exec("adsr", ["trigger", env], __.find("#"+instance_id+"_adsr"));
+
+                //register this instance as the only active voice for the pitch
+                voices[note_number]=instance_id;
             });
         },
         noteOff: function (params) {
@@ -312,10 +342,8 @@ cracked.polysynth = function (params) {
                 var instance_id = note_number ? voices[note_number] : false;
                 //if its active
                 if(instance_id) {
-                    //call the adsr release
-                    cracked.exec("adsr", ["release", release], __.find("#"+instance_id+"_adsr"));
-                    //schedule the removal of the voice after it's done playing
-                    cracked.exec("remove", [((release*1000)+250)], __.find("."+instance_id+"_class"));
+                    //release the envelope and schedule the voice removal
+                    releaseVoice(el, instance_id, release);
                     //clear the active status so it can be run again
                     delete voices[note_number];
                 }
@@ -360,6 +388,56 @@ cracked.polysynth = function (params) {
             });
         }
     };
+
+    /**
+     * trigger the adsr release on a voice and schedule its removal once
+     * the release has finished playing. the removal callback identifies
+     * the voice by its own instance id, so a delayed removal of an old
+     * voice can never remove a voice that was retriggered on the same pitch.
+     * @private
+     * @param {Object} el polysynth container node
+     * @param {String} instance_id voice instance id
+     * @param {Number} release release time in seconds
+     */
+    function releaseVoice(el, instance_id, release) {
+        //call the adsr release (no-op if the nodes have already been removed)
+        var adsrNodes = __.find("#"+instance_id+"_adsr");
+        if (adsrNodes && adsrNodes.length) {
+            cracked.exec("adsr", ["release", release], adsrNodes);
+        }
+        //schedule the removal of the voice after it's done playing
+        setTimeout(function () {
+            removeVoice(el, instance_id);
+        }, ((release*1000)+250));
+    }
+
+    /**
+     * disconnect and remove every node belonging to this voice instance,
+     * then drop its active_voices entry. the instance id is checked at
+     * removal time so only this exact voice is touched, and any selector
+     * or active_voices entries left pointing at the deleted nodes are
+     * cleaned up as well.
+     * @private
+     * @param {Object} el polysynth container node
+     * @param {String} instance_id voice instance id
+     */
+    function removeVoice(el, instance_id) {
+        var voices = el.getParams().settings.active_voices;
+        var classNodes = __.find("."+instance_id+"_class");
+
+        if (classNodes && classNodes.length) {
+            //stop, disconnect and drop the node store & selector lookup entries
+            cracked.exec("remove", [0], classNodes);
+        }
+
+        //only clear the active entry while it still points at THIS instance.
+        //a retriggered voice on the same pitch must survive the old timeout.
+        Object.keys(voices).map(function (pitch) {
+            if (voices[pitch] === instance_id) {
+                delete voices[pitch];
+            }
+        });
+    }
 
     if (methods[params]) {
         methods[params].apply(this, Array.prototype.slice.call(arguments, 1));

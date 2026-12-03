@@ -142,26 +142,40 @@ div {
     }
 
     play() {
-      if (this.input.validity.valid) {
-        this.stop()
-        this.currentPlayingBytebeat = new BytebeatNode(this.context, {
-          bytebeat: this.value,
-          frequency: Number(this.rate.value),
-          tempo: Number(this.tempo.value),
-          floatMode: this.beatType.value === 'Floatbeat',
-          sampleRate: this.context.sampleRate
-        })
-        this.currentPlayingBytebeat.connect(this.limiter)
-        this.currentPlayingBytebeat.start()
+      this.validate()
+      if (!this.input.validity.valid) {
+        // Invalid code: don't start playback and don't disturb any
+        // currently playing node — the last good configuration keeps
+        // sounding until the code is fixed and play is pressed again.
+        return
       }
+      // Release the previous node before creating the new one so a
+      // parameter change while playing swaps nodes atomically and rapid
+      // successive changes can never stack multiple sounding nodes.
+      this.#releaseCurrentNode()
+      this.currentPlayingBytebeat = new BytebeatNode(this.context, {
+        bytebeat: this.value,
+        frequency: Number(this.rate.value) || 8000,
+        tempo: Number(this.tempo.value) || 120,
+        floatMode: this.beatType.value === 'Floatbeat',
+        sampleRate: this.context.sampleRate
+      })
+      this.currentPlayingBytebeat.connect(this.limiter)
+      this.currentPlayingBytebeat.start()
       this.hasChanged = false
       this.isPlaying = true
     }
     stop() {
-      if (this.currentPlayingBytebeat) {
-        this.currentPlayingBytebeat.stop()
-      }
+      this.#releaseCurrentNode()
       this.isPlaying = false
+    }
+    #releaseCurrentNode() {
+      const node = this.currentPlayingBytebeat
+      if (node) {
+        this.currentPlayingBytebeat = null
+        node.stop()
+        node.disconnect()
+      }
     }
     validate() {
       this.input.setCustomValidity(

@@ -1,4 +1,4 @@
-import { evaluateBytebeat } from "./bytebeat-utils.js"
+import { evaluateBytebeat, bytebeatDeltas } from "./bytebeat-utils.js"
 
 /** 
  * @typedef {{
@@ -48,8 +48,9 @@ class BytebeatProcessor extends AudioWorkletProcessor {
     this.sampleRate = options.processorOptions.sampleRate
     this.frequency = options.processorOptions.frequency
     this.tempo = options.processorOptions.tempo
-    this.tDelta = this.frequency / this.sampleRate
-    this.ttDelta = (this.tempo * 8192) / 120 / this.sampleRate
+    const { tDelta, ttDelta } = bytebeatDeltas(options.processorOptions)
+    this.tDelta = tDelta
+    this.ttDelta = ttDelta
     this.port.onmessage = (/** @type {{ data: { message: any; stopTime: any; startTime: any; }; }} */ event) => {
       switch (event.data.message) {
         case 'stop':

@@ -13,6 +13,19 @@ export function validateBytebeat(bytebeat) {
   }
 }
 
+/**
+ * Per-sample increments for `t` and `tt`, derived from the playback
+ * configuration. Pure so it can be shared by the worklet processor and tests.
+ * @param {{ frequency: number, tempo: number, sampleRate: number }} options
+ * @return {{ tDelta: number, ttDelta: number }}
+ */
+export function bytebeatDeltas({ frequency, tempo, sampleRate }) {
+  return {
+    tDelta: frequency / sampleRate,
+    ttDelta: (tempo * 8192) / 120 / sampleRate,
+  }
+}
+
 /** @param {string} bytebeat */
 export function evaluateBytebeat(bytebeat) {
   return new Function(

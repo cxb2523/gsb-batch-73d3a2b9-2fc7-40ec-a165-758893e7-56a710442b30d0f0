@@ -145,17 +145,81 @@
         ].forEach((el) => el.classList.toggle("hidden"));
       }
 
-      async function decodeAudio() {
-        const reader = new FileReader();
-        reader.readAsArrayBuffer(fileInput.files[0]);
-        return new Promise((resolve) => {
-          reader.addEventListener("load", (e) => {
-            resolve(ctx.decodeAudioData(e.target.result));
-          });
-        });
+      //#region export jobs
+      const EXPORT_CANCELLED = "ExportCancelled";
+      let currentJob = null;
+      let jobCounter = 0;
+
+      function exportCancelledError() {
+        const error = new Error("Export cancelled");
+        error.name = EXPORT_CANCELLED;
+        return error;
       }
 
-      async function applyFilterToBuffer(buffer) {
+      function isJobActive(job) {
+        return !job.cancelled && currentJob === job;
+      }
+
+      function assertJobActive(job) {
+        if (!isJobActive(job)) throw exportCancelledError();
+      }
+
+      function setExporting(exporting) {
+        saveWavButton.disabled = exporting;
+        saveMp3Button.disabled = exporting;
+      }
+
+      // Snapshot every filter parameter synchronously, at the moment the user
+      // starts an export. Later UI changes only affect the live preview.
+      function readFilterSnapshot() {
+        return {
+          type: typeSelect.value,
+          frequency: +frequencyInput.value,
+          detune: +detuneInput.value,
+          q: +qInput.value,
+          gain: +gainInput.value,
+        };
+      }
+
+      function releaseJobResources(job) {
+        if (job.worker) {
+          job.worker.terminate();
+          job.worker = null;
+        }
+        for (const url of job.urls) {
+          URL.revokeObjectURL(url);
+        }
+        job.urls.clear();
+      }
+
+      function cancelJob(job) {
+        if (!job || job.cancelled) return;
+        job.cancelled = true;
+        releaseJobResources(job);
+        if (job.pendingReject) {
+          const reject = job.pendingReject;
+          job.pendingReject = null;
+          reject(exportCancelledError());
+        }
+        if (currentJob === job) {
+          currentJob = null;
+          setExporting(false);
+        }
+      }
+
+      async function decodeAudio(file) {
+        const arrayBuffer = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.addEventListener("load", (event) =>
+            resolve(event.target.result)
+          );
+          reader.addEventListener("error", () => reject(reader.error));
+          reader.readAsArrayBuffer(file);
+        });
+        return ctx.decodeAudioData(arrayBuffer);
+      }
+
+      async function applyFilterToBuffer(buffer, params) {
         const offlineCtx = new OfflineAudioContext({
           numberOfChannels: buffer.numberOfChannels,
           sampleRate: buffer.sampleRate,
@@ -165,39 +229,26 @@
         bufferNode.buffer = buffer;
         bufferNode.start();
         const filterNode = offlineCtx.createBiquadFilter();
-        filterNode.type = typeSelect.options[typeSelect.selectedIndex].value;
-        filterNode.frequency.value = +frequencyInput.value;
-        filterNode.detune.value = +detuneInput.value;
-        filterNode.Q.value = +qInput.value;
-        filterNode.gain.value = +gainInput.value;
+        filterNode.type = params.type;
+        filterNode.frequency.value = params.frequency;
+        filterNode.detune.value = params.detune;
+        filterNode.Q.value = params.q;
+        filterNode.gain.value = params.gain;
         bufferNode.connect(filterNode);
         filterNode.connect(offlineCtx.destination);
         return offlineCtx.startRendering();
       }
 
-      function downloadBlob(blob, type) {
+      function downloadBlob(job, blob, type) {
+        const url = URL.createObjectURL(blob);
+        job.urls.add(url);
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = `${fileInput.files[0].name}-bass-b00sted.${type}`;
+        a.href = url;
+        a.download = `${job.fileName}-bass-b00sted.${type}`;
         a.click();
-        URL.revokeObjectURL(a.href);
+        job.urls.delete(url);
+        URL.revokeObjectURL(url);
       }
-
-      const logToOutput = (string) => (savingOutput.innerHTML = string);
-
-      const saveWav = async (output) => {
-        if (!fileInput.files.length) return;
-        output("Decoding audio");
-        const buffer = await decodeAudio();
-        output("Applying filter");
-        const resultingBuffer = await applyFilterToBuffer(buffer);
-        output("Encoding WAV");
-        const waveBlob = await Promise.resolve(
-          audioBufferToWave(resultingBuffer)
-        );
-        downloadBlob(waveBlob, "wav");
-        output("Success");
-      };
 
       const timeToSeconds = (string) => {
         const parts = string.split(/[:\.]/g);
@@ -206,81 +257,178 @@
         );
       };
 
-      const saveMp3 = async (output) => {
-        if (!fileInput.files.length) return;
-        let durationSeconds;
-        const worker = new Worker("./ffmpeg-worker-mp4.js");
-        const readyPromise = new Promise((resolve) => {
+      const MP3_ARGUMENTS = [
+        "-i",
+        "input",
+        "-ab",
+        "320k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-acodec",
+        "libmp3lame",
+        "output.mp3",
+      ];
+
+      function runMp3Encoder(job, arrayBuffer) {
+        return new Promise((resolve, reject) => {
+          const worker = new Worker("./ffmpeg-worker-mp4.js");
+          job.worker = worker;
+          let settled = false;
+          let started = false;
+          let durationSeconds = 0;
+
+          const settle = (settleWith, value) => {
+            if (settled) return;
+            settled = true;
+            if (job.pendingReject === abort) job.pendingReject = null;
+            settleWith(value);
+          };
+          const abort = () => settle(reject, exportCancelledError());
+
+          job.pendingReject = abort;
+
+          worker.addEventListener("error", (event) => {
+            settle(reject, event.error || new Error("MP3 encoder failed"));
+          });
           worker.addEventListener("message", (event) => {
-            if (event.data.type === "ready") {
-              return resolve();
-            }
-            if (event.data.type === "stderr") {
-              console.log(event.data.data);
-              const durationInOutput = /Duration: ([^,]*)/.exec(
-                event.data.data
-              );
-              if (durationInOutput && durationInOutput[1])
-                durationSeconds = timeToSeconds(durationInOutput[1]);
-              const progressInOutput = /time=([^ ]*)/.exec(event.data.data);
-              if (progressInOutput && progressInOutput[1]) {
-                progressSeconds = timeToSeconds(progressInOutput[1]);
-                output(
-                  `Encoding MP3 (${Math.floor(
-                    (progressSeconds / durationSeconds) * 100
-                  )}%)`
-                );
+            if (settled || !isJobActive(job)) return;
+            const message = event.data || {};
+            switch (message.type) {
+              case "ready":
+                if (started) return;
+                started = true;
+                job.report("Encoding MP3");
+                worker.postMessage({
+                  type: "run",
+                  arguments: MP3_ARGUMENTS,
+                  MEMFS: [
+                    {
+                      data: new Uint8Array(arrayBuffer),
+                      name: "input",
+                    },
+                  ],
+                });
+                return;
+              case "stderr": {
+                console.log(message.data);
+                const durationMatch = /Duration: ([^,]*)/.exec(message.data);
+                if (durationMatch && durationMatch[1]) {
+                  durationSeconds = timeToSeconds(durationMatch[1]);
+                }
+                const progressMatch = /time=([^ ]*)/.exec(message.data);
+                if (
+                  progressMatch &&
+                  progressMatch[1] &&
+                  durationSeconds > 0
+                ) {
+                  const progressSeconds = timeToSeconds(progressMatch[1]);
+                  job.report(
+                    `Encoding MP3 (${Math.floor(
+                      (progressSeconds / durationSeconds) * 100
+                    )}%)`
+                  );
+                }
+                return;
               }
+              case "done":
+                settle(resolve, message.data.MEMFS[0].data);
+                return;
+              case "error":
+                settle(reject, new Error(String(message.data)));
+                return;
+              case "exit":
+                // The encoder emits `exit` before `done`; only a non-zero
+                // exit code is a failure.
+                if (Number(message.data) !== 0) {
+                  settle(reject, new Error(`MP3 encoder exited (${message.data})`));
+                }
+                return;
+              case "abort":
+                settle(reject, new Error(`MP3 encoder aborted (${message.data})`));
+                return;
             }
-            console.log(event);
           });
         });
-        output("Decoding audio");
-        const buffer = await decodeAudio();
-        output("Applying filter");
-        const resultingBuffer = await applyFilterToBuffer(buffer);
-        output("Encoding WAV for conversion");
-        const waveBlob = await Promise.resolve(
-          audioBufferToWave(resultingBuffer)
-        );
-        const arrayBuffer = await waveBlob.arrayBuffer();
-        output("Setting up mp3 encoder (once)");
-        await readyPromise;
-        output("Encoding MP3");
-        const arguments = [
-          "-i",
-          "input",
-          "-ab",
-          "320k",
-          "-ar",
-          "44100",
-          "-ac",
-          "2",
-          "-acodec",
-          "libmp3lame",
-          "output.mp3",
-        ];
-        worker.postMessage({
-          type: "run",
-          arguments,
-          MEMFS: [
-            {
-              data: new Uint8Array(arrayBuffer),
-              name: "input",
-            },
-          ],
-        });
-        const result = await new Promise((resolve) => {
-          worker.addEventListener("message", () => {
-            if (event.data.type === "done") resolve(event);
+      }
+
+      async function runExport(job, kind) {
+        try {
+          job.report("Decoding audio");
+          const buffer = await decodeAudio(job.file);
+          assertJobActive(job);
+
+          job.report("Applying filter");
+          const resultingBuffer = await applyFilterToBuffer(buffer, job.params);
+          assertJobActive(job);
+
+          job.report(
+            kind === "wav" ? "Encoding WAV" : "Encoding WAV for conversion"
+          );
+          const waveBlob = audioBufferToWave(resultingBuffer);
+          assertJobActive(job);
+
+          if (kind === "wav") {
+            downloadBlob(job, waveBlob, "wav");
+            job.report("Success");
+            return;
+          }
+
+          const arrayBuffer = await waveBlob.arrayBuffer();
+          assertJobActive(job);
+
+          job.report("Setting up mp3 encoder (once)");
+          const mp3Data = await runMp3Encoder(job, arrayBuffer);
+          assertJobActive(job);
+
+          downloadBlob(job, new Blob([mp3Data], { type: "audio/mp3" }), "mp3");
+          job.report("Success");
+        } finally {
+          releaseJobResources(job);
+        }
+      }
+
+      function startExport(kind) {
+        if (!fileInput.files.length) return;
+
+        // A new export always supersedes the previous one: terminate its
+        // worker, release its object URLs and keep it from writing progress
+        // or triggering a download.
+        if (currentJob) cancelJob(currentJob);
+
+        const file = fileInput.files[0];
+        const job = {
+          id: (jobCounter += 1),
+          file,
+          fileName: file.name || "audio",
+          params: readFilterSnapshot(),
+          cancelled: false,
+          worker: null,
+          urls: new Set(),
+          pendingReject: null,
+        };
+        job.report = (text) => {
+          if (isJobActive(job)) savingOutput.textContent = text;
+        };
+        currentJob = job;
+        setExporting(true);
+        job.report("Decoding audio");
+
+        runExport(job, kind)
+          .catch((error) => {
+            if (error && error.name === EXPORT_CANCELLED) return;
+            console.log(error);
+            job.report("Error :(");
+          })
+          .finally(() => {
+            if (currentJob === job) {
+              currentJob = null;
+              setExporting(false);
+            }
           });
-        });
-        const data = result.data.data.MEMFS[0].data;
-        const mp3Blob = new Blob([data], { type: "audio/mp3" });
-        downloadBlob(mp3Blob, "mp3");
-        worker.terminate();
-        output("Success");
-      };
+      }
+      //#endregion
 
       // source: https://stackoverflow.com/a/30045041
       function audioBufferToWave(audioBuffer) {
@@ -377,6 +525,8 @@
       //#region event listeners
       fileInput.addEventListener("change", (e) => {
         if (!e.target.files.length) return;
+        // Switching the input file invalidates any export in flight.
+        if (currentJob) cancelJob(currentJob);
         if (previewAudio.src) {
           URL.revokeObjectURL(previewAudio.src);
         }
@@ -399,22 +549,8 @@
         filterNode.gain.value = +gainInput.value;
       });
       advancedButton.addEventListener("click", toggleAdvancedMode);
-      saveWavButton.addEventListener("click", async () => {
-        try {
-          await saveWav(logToOutput);
-        } catch (e) {
-          console.log(e);
-          logToOutput("Error :(");
-        }
-      });
-      saveMp3Button.addEventListener("click", async () => {
-        try {
-          await saveMp3(logToOutput);
-        } catch (e) {
-          console.log(e);
-          logToOutput("Error :(");
-        }
-      });
+      saveWavButton.addEventListener("click", () => startExport("wav"));
+      saveMp3Button.addEventListener("click", () => startExport("mp3"));
       //#endregion
     })();
   </script>

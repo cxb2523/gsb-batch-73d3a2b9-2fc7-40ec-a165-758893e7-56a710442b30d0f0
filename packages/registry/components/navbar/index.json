@@ -1,0 +1,14 @@
+{
+  "name": "navbar",
+  "files": [
+    {
+      "path": "components/neonblade-ui/navbar/index.tsx",
+      "url": "https://neonbladeui-registry.vercel.app/components/navbar/index.tsx"
+    },
+    {
+      "path": "components/neonblade-ui/navbar/navbar.css",
+      "url": "https://neonbladeui-registry.vercel.app/components/navbar/navbar.css"
+    }
+  ],
+  "dependencies": []
+}

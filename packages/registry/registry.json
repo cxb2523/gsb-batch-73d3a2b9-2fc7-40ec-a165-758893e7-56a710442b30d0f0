@@ -1,0 +1,228 @@
+{
+  "components": [
+    {
+      "name": "accent-frame",
+      "category": "elements",
+      "description": "Corner bracket accent frame for highlighting content"
+    },
+    {
+      "name": "ascii-rain",
+      "category": "backgrounds",
+      "description": "Animated Matrix-style ASCII rain background"
+    },
+
+    {
+      "name": "holographic-terrain",
+      "category": "backgrounds",
+      "description": "Three.js wireframe terrain animated with layered sine waves and a cursor-reactive Gaussian bump."
+    },
+
+    {
+      "name": "neon-tide",
+      "category": "backgrounds",
+      "description": "Three.js cinematic 3D wave surface flowing diagonally between screen corners, with single or dual-color gradients, glow/gloss lighting, and cursor-reactive ripples."
+    },
+
+    {
+      "name": "neon-cascade",
+      "category": "backgrounds",
+      "description": "Three.js field of vertical light lines that bend forward into the camera as they fall. Flowing or static, with quarter-arc depth, tip colour, sway, glow, and pointer parallax."
+    },
+
+    {
+      "name": "void-vortex",
+      "category": "backgrounds",
+      "description": "Three.js accretion-disk particle vortex with Keplerian rotation, inward spiral, glowing singularity core, and a cursor-reactive gravity well."
+    },
+
+    {
+      "name": "glyph-city",
+      "category": "backgrounds",
+      "description": "Animated glyph cityscape with neon buildings, antennas, blinking peak lights, and flying vehicles. Multiple variants"
+    },
+    {
+      "name": "cyber-circuit",
+      "category": "backgrounds",
+      "description": "Static SVG circuit traces entering from the corners with glowing terminal nodes. Configurable colors, line weight, dot style, and glow intensity."
+    },
+    {
+      "name": "badge",
+      "category": "elements",
+      "description": "Futuristic label badge with pill, rectangle, and corner-cut shapes"
+    },
+    {
+      "name": "border-beam-corner-cut-card",
+      "category": "cards",
+      "description": "Corner-cut card with animated conic-gradient beam border"
+    },
+    {
+      "name": "notch-card",
+      "category": "cards",
+      "description": "Futuristic card with customizable rectangular notch indentations on any sides, animated beam border, gradient border, hover effects, and full color control"
+    },
+    {
+      "name": "lightning-button",
+      "category": "buttons",
+      "description": "A button with crackling lightning tendrils that connect its border to the cursor when it's within range"
+    },
+    {
+      "name": "corner-cut-button",
+      "category": "buttons",
+      "description": "A Button with clipped polygon corner with high customizability"
+    },
+    {
+      "name": "neon-input",
+      "category": "inputs",
+      "description": "A highly customizable neon input text field with various styles"
+    },
+    {
+      "name": "datalines-with-grid",
+      "category": "backgrounds",
+      "description": "Animated data lines and grid background"
+    },
+    {
+      "name": "glitch-text",
+      "category": "text",
+      "description": "RGB-split CSS glitch text with multiple intensities"
+    },
+    {
+      "name": "neon-glow",
+      "category": "text",
+      "description": "Highly customizable neon glow text with single color, multi-color gradients (linear, radial, conic), glow intensities, and animated effects"
+    },
+    {
+      "name": "neon-glow-corner-cut-card",
+      "category": "cards",
+      "description": "Corner-cut card with neon gradient glow on hover"
+    },
+    {
+      "name": "navbar",
+      "category": "navbars",
+      "description": "All-in-one navbar: standard or dock variant, submenus, profile menu, transparent/glass/solid backgrounds, fixed/floating/sticky positioning"
+    },
+    {
+      "name": "timeline",
+      "category": "elements",
+      "description": "Futuristic neon timeline with multiple variants, dot shapes, line styles, and animate-in"
+    },
+    {
+      "name": "footer",
+      "category": "footers",
+      "description": "All-in-one footer: minimal, columns, centered, and mega variants with socials, newsletter, link groups, and glass/solid backgrounds"
+    },
+    {
+      "name": "hexagons",
+      "category": "backgrounds",
+      "description": "Flat-top hexagon grid with customizable fill, border colors, hover highlight, ambient glow, and animated beam lines flowing along hex edges."
+    },
+    {
+      "name": "card-slider",
+      "category": "sliders",
+      "description": "A generic card / image / video slider with touch swipe, arrow navigation, progress indicator (bar, dots, or counter), responsive visible count, auto-play, and full color customization."
+    },
+    {
+      "name": "crosshair",
+      "category": "cursors",
+      "description": "Animated crosshair cursor with two counter-rotating partial rings and a center crosshair. Fully customizable colors, sizes, ring thickness, arc gap, rotation speed, and glow intensity."
+    },
+    {
+      "name": "outline-text",
+      "category": "text",
+      "description": "Outline-only text with customizable stroke color, fill, stroke width, per-letter proximity hover effect, color transitions, and neon glow."
+    },
+    {
+      "name": "pluviophile",
+      "category": "backgrounds",
+      "description": "Natural rain background with canvas-rendered falling streaks. Configurable angle, speed, color, density, and drop size."
+    },
+    {
+      "name": "neon-modal",
+      "category": "elements",
+      "description": "Cyberpunk-styled modal dialog with corner cuts, neon glow, animated entry/exit, scrollable body, header/footer slots, and full color customization."
+    },
+    {
+      "name": "neon-line-chart",
+      "category": "charts",
+      "description": "Recharts-powered line/area chart with neon glow strokes, gradient area fills, multi-series support, and a corner-cut tooltip."
+    },
+    {
+      "name": "neon-bar-chart",
+      "category": "charts",
+      "description": "Recharts-powered bar chart with top-rounded neon bars, glow drop-shadow, multi-color mode, multi-series support, and horizontal layout."
+    },
+    {
+      "name": "neon-donut-chart",
+      "category": "charts",
+      "description": "Recharts-powered donut/ring chart with per-segment neon glow, interactive center label, hover dimming, and auto color palette."
+    },
+    {
+      "name": "neon-sparkline",
+      "category": "charts",
+      "description": "Inline mini sparkline for embedding in KPI cards and stat widgets. Neon glow stroke, gradient fill, and a minimal tooltip."
+    },
+    {
+      "name": "stat-card",
+      "category": "charts",
+      "description": "Dashboard KPI metric card with neon corner accents, scan-line hover, large value display, trend arrow with color coding, and embedded NeonSparkline."
+    },
+    {
+      "name": "neon-table",
+      "category": "tables",
+      "description": "Sortable, paginated data table with neon scan-line row hover, corner accent marks, animated sort indicators, custom cell renderers, striped rows, and cyberpunk pagination."
+    },
+    {
+      "name": "progress-bar",
+      "category": "elements",
+      "description": "Horizontal neon progress bar with solid, segmented, striped, and pulse variants. Supports size presets, glow, label, and smooth fill transition."
+    },
+    {
+      "name": "circular-progress",
+      "category": "elements",
+      "description": "SVG arc-based radial progress ring with neon glow filter, animated fill, tick mark, center value display, and sub-label."
+    },
+    {
+      "name": "neon-toggle",
+      "category": "inputs",
+      "description": "Accessible switch/toggle with neon-glowing track, animated thumb, spark particle burst on activation, size presets, and full color control."
+    },
+    {
+      "name": "neon-checkbox",
+      "category": "inputs",
+      "description": "Corner-cut cyberpunk checkbox with neon glow on check, animated SVG checkmark, indeterminate state, and accessible aria-checked."
+    },
+    {
+      "name": "neon-select",
+      "category": "inputs",
+      "description": "Accessible custom dropdown with keyboard navigation, controlled/uncontrolled modes, neon glow trigger, animated clip-path listbox, and disabled option support."
+    },
+    {
+      "name": "fox-cursor",
+      "category": "cursors",
+      "description": "Geometric fox face cursor. Customizable color, size, stroke width, glow, and fill opacity."
+    },
+    {
+      "name": "rain-loader",
+      "category": "progress",
+      "description": "Four bars drop in one by one with staggered delay, hold together at the base, then fall away in sequence. Ideal for card, image, and section skeleton loaders."
+    },
+    {
+      "name": "turbine-loader",
+      "category": "progress",
+      "description": "A mechanical turbine-style spinner with concentric counter-rotating rings, full color and glow control, and customizable blade count, speed, and proportions."
+    },
+    {
+      "name": "grid-floor",
+      "category": "backgrounds",
+      "description": "Animated retro-futuristic perspective grid floor rendered on canvas. Customizable line color, glow, speed, columns, rows, horizon position, and opacity."
+    },
+    {
+      "name": "grid-scene",
+      "category": "backgrounds",
+      "description": "Canvas-based perspective grid with a floor and mirrored ceiling meeting at a shared horizon — classic synthwave room effect. Configurable gap, line color, glow, speed, columns, rows, and opacity."
+    }
+  ],
+  "stats": {
+    "totalComponents": 43,
+    "totalTemplates": 2
+  }
+}

@@ -1,0 +1,14 @@
+# Secrets: Telegram API keys and the logged-in session
+.env
+.session
+*.session
+
+# Local data: episode list and preview frames
+data/
+
+node_modules/
+.DS_Store
+*.log
+
+# Your own themes (see README → Make your own theme)
+my-themes/

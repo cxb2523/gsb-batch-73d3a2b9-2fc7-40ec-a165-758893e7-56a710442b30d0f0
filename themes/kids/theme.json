@@ -1,0 +1,16 @@
+{
+  "name": "Kids",
+  "logo": "⚡",
+  "color": "#0d1030",
+  "fonts": "https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;900&display=swap",
+  "strings": {
+    "en": {
+      "loaderMessages": ["Bouncing it over…", "Almost there!", "Grabbing the popcorn 🍿", "Get comfy…", "Here it comes!"],
+      "loaderDone": "Here we go! ✨"
+    },
+    "he": {
+      "loaderMessages": ["מקפיצים את הפרק…", "עוד רגע… כמעט!", "מכינים פופקורן 🍿", "מתרווחים על הספה…", "הנה זה בא!"],
+      "loaderDone": "יוצאים לדרך! ✨"
+    }
+  }
+}

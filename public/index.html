@@ -1,0 +1,164 @@
+<!doctype html>
+<!-- Template: the server fills in the double-brace placeholders from the theme and locale (lib/page.js). -->
+<html lang="{{lang}}" dir="{{dir}}" data-theme="{{themeName}}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <script>
+    // This device's settings live in localStorage ("tvod.settings"). The server can't read that, so they're
+    // copied into a cookie and the page reloads once, before anything shows, whenever the two differ.
+    (function () {
+      try {
+        var want = localStorage.getItem("tvod.settings");
+        var m = document.cookie.match(/(?:^|;\s*)tvod=([^;]*)/);
+        var have = m ? decodeURIComponent(m[1]) : null;
+        if (want === have) return sessionStorage.removeItem("tvod.sync");
+        if (sessionStorage.getItem("tvod.sync")) return; // cookies blocked: don't reload forever
+        sessionStorage.setItem("tvod.sync", "1");
+        document.cookie = want
+          ? "tvod=" + encodeURIComponent(want) + "; path=/; max-age=31536000; samesite=lax"
+          : "tvod=; path=/; max-age=0";
+        location.reload();
+      } catch (e) {}
+    })();
+  </script>
+  <meta name="theme-color" content="{{color}}" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="{{title}}" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="icons/favicon.png" />
+  <title>{{title}}</title>
+  {{fonts}}
+  <link rel="stylesheet" href="base.css" />
+  {{themeCss}}
+  <script>window.APP_CONFIG = {{config}};</script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="logo"><span class="logo-mark">{{logo}}</span><span class="logo-text">{{title}}</span></div>
+    <div class="topbar-actions">
+      <button class="icon-btn" id="refreshBtn" title="{{t.refresh}}" aria-label="{{t.refresh}}">↻</button>
+      <button class="icon-btn" id="settingsBtn" title="{{t.settings}}" aria-label="{{t.settings}}">⚙︎</button>
+    </div>
+  </header>
+
+  <main id="app">
+    <div class="loading-screen" id="loadingScreen">
+      <div class="spinner"></div>
+      <p id="loadingText">{{t.loading}}</p>
+    </div>
+
+    <section class="hero" id="hero" hidden>
+      <div class="hero-art" id="heroArt"><span class="num" id="heroNumber"></span></div>
+      <div class="hero-body">
+        <p class="eyebrow" id="heroEyebrow"></p>
+        <h1 id="heroTitle"></h1>
+        <div class="hero-progress" id="heroProgressWrap"><div id="heroProgress"></div></div>
+        <p class="hero-meta" id="heroMeta"></p>
+        <button class="play-btn" id="heroPlay"><span class="play-icon">▶</span><span id="heroPlayLabel"></span></button>
+      </div>
+    </section>
+
+    <section class="row" id="continueRow" hidden>
+      <h2>{{t.continueRow}}</h2>
+      <div class="scroller" id="continueList"></div>
+    </section>
+
+    <section class="row" id="seasonsRow" hidden>
+      <h2>{{t.seasonsRow}}</h2>
+      <div class="scroller seasons" id="seasonList"></div>
+    </section>
+
+    <section class="row" id="episodesRow" hidden>
+      <h2 id="episodesTitle"></h2>
+      <div class="grid" id="episodeGrid"></div>
+    </section>
+
+    <section class="row" id="extrasRow" hidden>
+      <h2 id="extrasTitle">{{t.extrasRow}}</h2>
+      <div class="grid" id="extrasGrid"></div>
+    </section>
+  </main>
+
+  <div class="player" id="player" hidden>
+    <video id="video" playsinline controls preload="auto"></video>
+    <div class="player-top" id="playerTop">
+      <button class="icon-btn big" id="closePlayer" aria-label="{{t.back}}">✕</button>
+      <div class="player-title" id="playerTitle"></div>
+      <button class="pill-btn" id="nextBtn">{{t.nextEpisode}}</button>
+    </div>
+    <div class="player-loading" id="playerLoading">
+      <div class="loader-backdrop" id="loaderBackdrop"></div>
+      {{loaderBackground}}
+      <div class="loader-content">
+        {{loader}}
+        <p class="loader-title" id="loaderTitle"></p>
+        <p class="loader-msg" id="playerLoadingText"></p>
+      </div>
+    </div>
+    <div class="player-end" id="playerEnd" hidden>
+      <p>{{t.upNextIn}}</p>
+      <h3 id="upNextTitle"></h3>
+      <div class="end-actions">
+        <button class="play-btn" id="playNextNow"><span class="play-icon">▶</span>{{t.playNow}}</button>
+        <button class="pill-btn" id="cancelNext">{{t.notNow}}</button>
+      </div>
+    </div>
+    <div class="player-error" id="playerError" hidden>
+      <p>{{t.loadError}}</p>
+      <button class="play-btn" id="retryBtn">{{t.retry}}</button>
+    </div>
+  </div>
+
+  <!-- Settings: a long press first, so kids don't change things by accident -->
+  <div class="sheet" id="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <h2 id="settingsTitle">{{t.settings}}</h2>
+        <button class="icon-btn" id="settingsClose" aria-label="{{t.settingsCancel}}">✕</button>
+      </div>
+
+      <div class="hold-gate" id="holdGate">
+        <button class="hold-btn" id="holdBtn" aria-describedby="holdHint">
+          <svg viewBox="0 0 100 100" aria-hidden="true"><circle class="hold-track" cx="50" cy="50" r="44" /><circle class="hold-fill" cx="50" cy="50" r="44" pathLength="100" /></svg>
+          <span>⚙︎</span>
+        </button>
+        <p class="hold-label">{{t.settingsHold}}</p>
+        <p class="hold-hint" id="holdHint">{{t.settingsHoldHint}}</p>
+      </div>
+
+      <form class="settings-form" id="settingsForm" hidden>
+        <fieldset>
+          <legend>{{t.settingsTheme}}</legend>
+          <div class="theme-options" id="themeOptions"></div>
+        </fieldset>
+        <fieldset>
+          <legend>{{t.settingsLanguage}}</legend>
+          <div class="chip-options" id="localeOptions"></div>
+        </fieldset>
+        <fieldset>
+          <label class="switch-row">
+            <span><b>{{t.settingsSeasons}}</b><small>{{t.settingsSeasonsHint}}</small></span>
+            <input type="checkbox" id="seasonsToggle" role="switch" />
+          </label>
+        </fieldset>
+        <p class="settings-note">{{t.settingsDevice}}</p>
+        <div class="sheet-actions">
+          <button type="button" class="link-btn" id="settingsReset">{{t.settingsReset}}</button>
+          <button type="submit" class="play-btn">{{t.settingsSave}}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden>
+    <span id="toastText"></span>
+    <button id="toastUndo">{{t.undo}}</button>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

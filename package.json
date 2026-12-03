@@ -1,0 +1,32 @@
+{
+  "name": "telegram-vod",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Turn a Telegram channel into a themed, Netflix-style video library on your home network. Streams episodes on demand and deletes them after watching.",
+  "main": "server.js",
+  "scripts": {
+    "login": "node login.js",
+    "start": "node server.js",
+    "service:install": "scripts/service.sh install",
+    "service:uninstall": "scripts/service.sh uninstall",
+    "service:status": "scripts/service.sh status",
+    "service:logs": "scripts/service.sh logs",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "big-integer": "^1.6.52",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "input": "^1.0.1",
+    "qrcode-terminal": "^0.12.0",
+    "telegram": "^2.26.22"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dsternlicht/telegram-vod.git"
+  }
+}

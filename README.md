@@ -127,6 +127,26 @@ starts on a rung picked from measured throughput, and pre-fetches the first segm
 (`js/prefetch.js`). Nothing is transcoded or re-encoded on the server; the player receives each source's native
 ladder.
 
+Three viewer choices last for the whole watching session — across episodes, audio-edition switches, full screen
+and picture-in-picture:
+
+- **Quality.** A manual pick is a *ceiling*, not a fixed level: it is remembered as a height (720p), so it means
+  the same thing on the next episode's differently-shaped ladder. Screen size, the asynchronous decoder probe and
+  episode changes can lower the momentary cap but never cross it; only choosing **Auto** clears it.
+- **Subtitles** and **audio** are remembered as languages, and matched against each new stream's track list, so a
+  manifest that orders its tracks differently still restores the right one. A saved language this episode doesn't
+  carry falls back to English (subtitles) or the manifest's own default (audio).
+- A stream resolution that finishes after a newer episode or edition has attached is discarded, and every decoder
+  event handler is bound to the stream that owns it, so an old stream's track indexes never reach the UI.
+
+The rules live in `js/player-state.js`; `tests/player/` has an offline harness that drives the real player through
+all of these transitions. See [`tests/player/README.md`](tests/player/README.md):
+
+```bash
+node tests/player/state.test.mjs   # rules only
+node tests/player/e2e.mjs          # the player in a headless browser, against two local HLS ladders
+```
+
 ### Stream resolution
 
 `js/sources.js` decides what can play for a title, in this order:
@@ -239,6 +259,7 @@ deploy user. Docker is optional (used for a FlareSolverr sidecar by one provider
 │   ├── preview.js          Desktop hover preview
 │   ├── modal.js            Title details
 │   ├── watch.js            HLS player and YORU Clarity
+│   ├── player-state.js     Session choices: quality ceiling, subtitle/audio language rules
 │   ├── sources.js          Stream registry
 │   ├── prefetch.js         Bandwidth probe and segment warm-up
 │   ├── recs.js             On-device recommender
@@ -249,6 +270,7 @@ deploy user. Docker is optional (used for a FlareSolverr sidecar by one provider
 ├── zoko.mjs · anizone.mjs · stream-urls.mjs   Stream gateway
 ├── streams/                catalog.json (owned streams), zoko.json (availability index)
 ├── scripts/                build.mjs, deploy.sh, sync-zoko.mjs
+├── tests/                  Offline player harness and local HLS fixtures
 ├── deploy/                 nginx snippets, systemd unit, install script, .env.example
 ├── tools/media/            Encoding pipeline for owned media
 └── docs/screenshots/       Images used in this README

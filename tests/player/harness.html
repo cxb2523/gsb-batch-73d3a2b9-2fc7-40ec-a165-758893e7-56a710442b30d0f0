@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YORU player harness</title>
+<link rel="stylesheet" href="/css/app.css">
+<link rel="stylesheet" href="/css/player.css">
+<style>
+  /* The real app hides <main> behind the player layer; the harness renders the player page directly. */
+  main#view { position: static; }
+</style>
+</head>
+<body>
+  <main id="view" tabindex="-1"></main>
+
+<!-- The real icon sheet is in index.html; the harness only needs the handful the player renders. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4.6v14.8a1 1 0 0 0 1.52.85l12.2-7.4a1 1 0 0 0 0-1.7L8.52 3.75A1 1 0 0 0 7 4.6Z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><g fill="currentColor"><rect x="6" y="4.5" width="4.2" height="15" rx="1"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1"/></g></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19.5 12h-15M10.5 6l-6 6 6 6"/></symbol>
+  <symbol id="i-back10" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 11.4a7.6 7.6 0 1 0 2.3-5.2"/><path d="M4.4 3.6v4.1h4.1"/></g><text x="12.3" y="15.6" fill="currentColor" font-size="7.2" font-weight="700" font-family="sans-serif" text-anchor="middle">10</text></symbol>
+  <symbol id="i-fwd10" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19.4 11.4a7.6 7.6 0 1 1-2.3-5.2"/><path d="M19.6 3.6v4.1h-4.1"/></g><text x="11.7" y="15.6" fill="currentColor" font-size="7.2" font-weight="700" font-family="sans-serif" text-anchor="middle">10</text></symbol>
+  <symbol id="i-vol-on" viewBox="0 0 24 24"><path fill="currentColor" d="M3.5 9.3h3.6L11.6 5v14l-4.5-4.3H3.5z"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M15 9a4.2 4.2 0 0 1 0 6M17.8 6.2a8.2 8.2 0 0 1 0 11.6"/></symbol>
+  <symbol id="i-vol-off" viewBox="0 0 24 24"><path fill="currentColor" d="M3.5 9.3h3.6L11.6 5v14l-4.5-4.3H3.5z"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="m15.5 9.5 5 5m0-5-5 5"/></symbol>
+  <symbol id="i-vol-low" viewBox="0 0 24 24"><path fill="currentColor" d="M3.5 9.3h3.6L11.6 5v14l-4.5-4.3H3.5z"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M15 9a4.2 4.2 0 0 1 0 6"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5.6v12.8a.9.9 0 0 0 1.38.76l9.4-6.4a.9.9 0 0 0 0-1.5l-9.4-6.4A.9.9 0 0 0 5 5.6Z"/><rect x="16.6" y="5" width="2.6" height="14" rx="1" fill="currentColor"/></symbol>
+  <symbol id="i-episodes" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><rect x="3" y="8.2" width="14.5" height="11.3" rx="1.6"/><path d="M6.5 5.2h12.9a1.6 1.6 0 0 1 1.6 1.6v9.4" stroke-linecap="round"/></g><path fill="currentColor" d="M8.4 11.2v5.3l4.4-2.65z"/></symbol>
+  <symbol id="i-subtitles" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 4.5h15a1.5 1.5 0 0 1 1.5 1.5v9.5a1.5 1.5 0 0 1-1.5 1.5H11l-4.5 3.5V17H4.5A1.5 1.5 0 0 1 3 15.5V6a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M7 9.5h6M15.5 9.5H17M7 13h2.5M12 13h5"/></g></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 16.5a8.6 8.6 0 1 1 16.4 0"/><path d="m12 13.6 4.2-4.6"/></g><circle cx="12" cy="13.8" r="1.7" fill="currentColor"/></symbol>
+  <symbol id="i-pip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><rect x="2.8" y="4.5" width="18.4" height="15" rx="1.8"/></g><rect x="12" y="11.6" width="7" height="5.6" rx="1" fill="currentColor"/></symbol>
+  <symbol id="i-fullscreen" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 9V4.5h4.5M15.5 4.5H20V9M20 15v4.5h-4.5M8.5 19.5H4V15"/></symbol>
+  <symbol id="i-fullscreen-exit" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8.5 4v4.5H4M20 8.5h-4.5V4M15.5 20v-4.5H20M4 15.5h4.5V20"/></symbol>
+  <symbol id="i-replay" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5v4h4"/></g></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.5h5.5V10M19.5 4.5 11 13"/><path d="M18 14v4.5a1 1 0 0 1-1 1H5.5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1H10"/></g></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+</defs></svg>
+
+<script type="module">
+  // The harness wires the player to local fixtures and a fake HLS engine, then plays a title entirely offline.
+  // It is the runnable form of the "local verification" note in tests/player/README.md.
+  import { watchPage } from '/js/watch.js';
+  import { remember } from '/js/components.js';
+  import { installFakeHls } from '/tests/player/fake-hls.js';
+
+  // `?real=1` uses the pinned hls.js build from the CDN instead of the fake engine (manifest parsing and track
+  // wiring are exercised; the fixtures have no decodable media, so the video itself won't render).
+  if (!new URLSearchParams(location.search).has('real')) installFakeHls();
+
+  const MEDIA = '/tests/media/out';
+
+  const TITLE = {
+    id: 1,
+    idMal: 1,
+    title: { romaji: 'Harness', english: 'Harness Session', userPreferred: 'Harness Session' },
+    format: 'TV',
+    episodes: 4,
+    status: 'FINISHED',
+    seasonYear: 2026,
+    duration: 24,
+    genres: ['Action'],
+    coverImage: { extraLarge: '', large: '', color: '#3b3a42' },
+    streamingEpisodes: [],
+    externalLinks: [],
+    recommendations: { nodes: [] },
+    relations: { edges: [] },
+  };
+  globalThis.YORU_DETAIL = async () => TITLE;
+  remember([TITLE]);
+
+  // Each episode points at one of the two ladders. s1 has 3 rungs, s2 has 5; both carry en/ja audio and en/es
+  // subtitles in *opposite orders*, so a stale track index or level index is immediately visible.
+  const srcFor = (ep, track) => {
+    const ladder = ep === 1 ? 's1' : 's2';
+    return {
+      type: 'hls',
+      src: `${MEDIA}/${ladder}/master.m3u8`,
+      // Zoko-style editions: the audio edition is its own stream, so switching it re-resolves and re-attaches.
+      zoko: true,
+      provider: 'zoko',
+      track,
+      segment: 6,
+      intro: [0, 10],
+      credits: null,
+      subtitles: [
+        { lang: 'en', label: 'English sidecar', src: `${MEDIA}/${ladder}/sidecar-en.vtt` },
+        { lang: 'es', label: 'Español sidecar', src: `${MEDIA}/${ladder}/sidecar-es.vtt` },
+      ],
+    };
+  };
+  globalThis.YORU_SOURCE_FOR = async (m, ep, track) => srcFor(ep, track);
+
+  // The harness records every resolution the player makes and can hold one of them open, so the e2e test can
+  // deliver a stale answer *after* a newer one and prove the player discards it.
+  const resolved = [];
+  globalThis.YORU_HARNESS = {
+    resolved,
+    hold: null, // { match(ep, track): boolean, release: () => void }
+  };
+  const resolveOne = (m, ep, track) => {
+    const src = srcFor(ep, track);
+    resolved.push({ ep, track, src, at: performance.now() });
+    const gate = globalThis.YORU_HARNESS.hold;
+    if (gate && gate.match(ep, track)) {
+      return new Promise((res) => gate.release(() => res(src)));
+    }
+    return Promise.resolve(src);
+  };
+  globalThis.YORU_SOURCE_FOR = resolveOne;
+
+
+  const view = document.querySelector('#view');
+  const ctx = {
+    cleanups: [],
+    alive: () => true,
+    dispose() { this.cleanups.splice(0).forEach((f) => { try { f(); } catch {} }); },
+  };
+  const routeOf = () => {
+    const raw = location.hash.replace(/^#/, '') || '/watch/1';
+    const [path, qs = ''] = raw.split('?');
+    const parts = path.split('/').filter(Boolean);
+    return { path: '/' + parts.join('/'), name: parts[0] || '', arg: parts[1] || '', params: new URLSearchParams(qs) };
+  };
+  // The real app keeps the player mounted and hands it the new route (`ctx.update`) on an episode change; the
+  // harness does the same, so switching episodes here exercises the in-session path, not a page reload.
+  watchPage(view, ctx, routeOf());
+  addEventListener('hashchange', () => ctx.update?.(routeOf()));
+  globalThis.YORU_HARNESS.ctx = ctx;
+</script>
+</body>
+</html>

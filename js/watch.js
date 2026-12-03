@@ -9,6 +9,7 @@ import { saveProgress, episodeState, titleState, resumePoint, DONE_AT } from './
 import { recommend } from './recs.js';
 import { leaveWatch, watchHref, takeWatchOrigin } from './nav.js';
 import { prefetchStream, startEstimate, rememberBandwidth, warmedBitrate, fastStartIndex, codecReady, playbackUrl, ensureBandwidth } from './prefetch.js';
+import { levelCapIndex, langOf, pickSubtitles, pickAudio } from './player-state.js';
 
 /* ---------- hls.js (loaded on demand, pinned + integrity-checked) ---------- */
 
@@ -16,6 +17,11 @@ const HLS_SRC = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js';
 const HLS_SRI = 'sha384-V5ruNBgmYcC3SJRUQeNykAAAgde5gOFq/Hu0CZj7bygDP0yRIhkvX8+w0u/7mRvr';
 let hlsLoading = null;
 function loadHls() {
+  // A test harness (or a host with its own engine build) can inject the Hls class or a local script, so the
+  // player can be exercised offline. Production takes the pinned, integrity-checked CDN build.
+  const inject = globalThis.YORU_HLS;
+  if (inject?.instance) return Promise.resolve(inject.instance);
+  if (inject === null) return Promise.reject(new Error('Player engine disabled')); // harness: native path only
   if (window.Hls) return Promise.resolve(window.Hls);
   return (hlsLoading ||= new Promise((res, rej) => {
     const s = document.createElement('script');
@@ -37,7 +43,7 @@ export const preloadPlayer = () => loadHls().catch(() => {});
 
 const PKEY = 'yoru:player:v1';
 const prefs = (() => {
-  const p = { vol: 1, muted: false, subs: 'en', audio: 'ja', size: 'm', ambient: true, edition: 'sub', clarity: !matchMedia('(pointer: coarse)').matches, motion: false };
+  const p = { vol: 1, muted: false, subs: 'en', audio: 'ja', size: 'm', ambient: true, edition: 'sub', clarity: !matchMedia('(pointer: coarse)').matches, motion: false, quality: null };
   try {
     Object.assign(p, JSON.parse(localStorage.getItem(PKEY)));
   } catch {}
@@ -51,6 +57,13 @@ const prefs = (() => {
     },
   };
 })();
+
+// A manually chosen quality is stored as a *height* (720, not “level 2”), so it keeps its meaning when the
+// next episode's ladder is ordered differently or has more/fewer rungs. null = Auto.
+const qualityPref = () => {
+  const q = prefs.get('quality');
+  return typeof q === 'number' && isFinite(q) && q > 0 ? q : null;
+};
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const SIZES = [
@@ -68,7 +81,6 @@ const clock = (s) => {
   const x = String(s % 60).padStart(2, '0');
   return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`;
 };
-const lang2 = (l) => String(l || '').slice(0, 2).toLowerCase();
 const isTouch = () => matchMedia('(hover: none)').matches;
 
 /* ---------- Markup ---------- */
@@ -185,8 +197,42 @@ export function watchPage(view, ctx, route) {
     hoverT: null,
     preview: null,
     subsKey: null,
+    // Session choices, resolved against the current stream's tracks. `qualityCap` is a height (null = Auto).
+    // These survive teardown/attach so an episode change, an edition switch or a re-resolution re-applies them.
+    qualityCap: qualityPref(),
+    audioLang: prefs.get('audio'),
+    subsLang: prefs.get('subs'),
+    srcTok: 0,
     ended: false,
   };
+  // Read-only snapshot of the session choices against the live stream, for diagnostics and the local harness.
+  // Not used by playback itself; it just makes "did the ceiling survive the switch?" observable.
+  S.snapshot = () => {
+    const hls = S.hls;
+    const levels = hls?.levels || [];
+    const cap = S.levelCap ?? -1;
+    const auds = audioOptions();
+    const subs = subOptions();
+    return {
+      ep: S.ep,
+      edition: S.edition,
+      qualityCap: S.qualityCap,
+      levelCap: cap,
+      capHeight: levels[cap]?.height ?? null,
+      autoLevelCapping: hls ? hls.autoLevelCapping : -1,
+      currentLevel: hls ? hls.currentLevel : -1,
+      currentHeight: hls?.levels?.[hls.currentLevel]?.height ?? null,
+      manualLevel: hls ? hls.manualLevel : -1,
+      audioLang: S.audioLang,
+      audioIndex: hls ? hls.audioTrack : -1,
+      audioLabel: auds.find((o) => o.i === (hls ? hls.audioTrack : -1))?.label ?? null,
+      subsLang: S.subsLang,
+      subsKey: S.subsKey,
+      subsLabel: subs.find((o) => o.key === S.subsKey)?.label ?? null,
+    };
+  };
+  // Expose it on the player element so the harness (and a curious developer) can read it from the DOM.
+  el._yoru = S;
 
   /* ---------- YORU Clarity: GPU upscale + adaptive sharpen + optional Motion 60 ---------- */
   // A 3.5 Mbps 1080p source scaled by the browser is soft. This renders the decoded frame through a WebGL2
@@ -405,6 +451,7 @@ void main(){
   ctx.cleanups.push(() => {
     persist(true); // never drop the final position to the save throttle
     S.token++;
+    S.srcTok++; // invalidate any in-flight stream resolution
     teardown();
     destroyPreview();
     popLayer();
@@ -424,9 +471,11 @@ void main(){
 
   async function load(id, ep, at) {
     const tok = ++S.token;
+    S.srcTok++; // an in-flight edition switch belongs to the episode we're leaving
     persist(true);
     teardown();
     Object.assign(S, { id, ep: ep || 1, nextDismissed: false, ended: false, src: null, next: null });
+    S.subsKey = null;
     el.dataset.state = 'loading';
     closePanel();
     closeSheet();
@@ -471,8 +520,13 @@ void main(){
     // Warm the next episode's first segment while this one plays. Auto-advance then starts from cache;
     // one segment is a few MB, and Save-Data users are left alone.
     if (S.next && !navigator.connection?.saveData) {
+      // Resolve the target up front: by the time the idle callback runs, S.next may belong to another episode.
+      const target = S.next;
+      const edition = S.edition;
+      const tok0 = S.token;
       const warm = () => {
-        sourceFor(S.next.m, S.next.ep, S.edition)
+        if (tok0 !== S.token) return; // episode changed while waiting
+        sourceFor(target.m, target.ep, edition)
           .then((src) => src && prefetchStream(playbackUrl(src), { segments: 1 }))
           .catch(() => {});
       };
@@ -494,24 +548,32 @@ void main(){
     if (resumed) pill(`Resumed from ${clock(start)}`, { label: 'Start over', act: () => seek(0) });
   }
 
-  // Best picture for *this* screen: allow one rung above the physical pixels the picture occupies (a downscaled
-  // 1440p looks crisper than native 1080p), but never pull 4K into a phone. Re-evaluated on resize/full screen.
+  /* ---------- Quality ceiling: screen, decoder, and the viewer share one cap ---------- */
+
+  // The ceiling is the *minimum* of three independent bounds: what the screen can usefully show, what the decoder
+  // accepts, and what the viewer chose. Only the viewer can raise it (by picking Auto); a resize, a decoder probe
+  // or a new episode can only lower it for the moment. The rule itself lives in player-state.js so it can be tested.
   function capForScreen() {
     const hls = S.hls;
-    if (!hls?.levels?.length) return;
+    if (!hls?.levels?.length) return S.levelCap ?? -1;
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const top = hls.levels.reduce((a, b) => (b.height > a.height ? b : a));
     const ar = top.width / top.height || 16 / 9;
-    const box = v.getBoundingClientRect();
-    const pictureH = Math.min(box.height, box.width / ar) * dpr;
-    const order = hls.levels.map((l, i) => ({ i, h: l.height })).sort((a, b) => a.h - b.h);
-    let k = order.findIndex((l) => l.h >= pictureH * 0.95);
-    if (k < 0) k = order.length - 1;
-    k = Math.min(order.length - 1, k + 1);
-    while (k > 0 && order[k].h > (S.decodeCap ?? Infinity)) k--;
-    const cap = order[k].i;
+    // In Picture-in-Picture the inline element's box is hidden/zero-sized; the floating window is the screen,
+    // and it doesn't change the ceiling. Reuse the last measured screen bound instead of collapsing to 240p.
+    const inPip = document.pictureInPictureElement === v;
+    let pictureH;
+    if (inPip) pictureH = S.pictureH || Math.min(innerHeight, innerWidth / ar) * dpr;
+    else {
+      const box = v.getBoundingClientRect();
+      pictureH = Math.min(box.height, box.width / ar) * dpr;
+      S.pictureH = pictureH;
+    }
+    const cap = levelCapIndex(hls.levels, { pictureH, decodeCap: S.decodeCap, manualHeight: S.qualityCap });
+    S.levelCap = cap;
     if (hls.autoLevelCapping !== cap) hls.autoLevelCapping = cap;
     clarity.resize();
+    return cap;
   }
   addEventListener('resize', capForScreen);
   document.addEventListener('fullscreenchange', capForScreen);
@@ -544,6 +606,7 @@ void main(){
 
   function teardown() {
     S.decodeCap = Infinity;
+    S.levelCap = -1;
     clearInterval(S.countdown);
     S.countdown = null;
     // Only trust the player's estimate if no real measurement exists (cache hits inflate it).
@@ -587,7 +650,9 @@ void main(){
   // Highest rendition this device can decode: an upper bound for ABR. `smooth` is advisory and reports false
   // for 1080p on many desktop GPUs, which would otherwise pin the player to 720p forever.
   async function capForDecoder(hls) {
-    if (!navigator.mediaCapabilities?.decodingInfo || !hls.levels?.length) return;
+    if (!navigator.mediaCapabilities?.decodingInfo || !hls.levels?.length) return capForScreen();
+    // A probe that lands after the episode (or edition) changed must not touch the new stream's cap.
+    if (hls !== S.hls) return;
     const checks = await Promise.all(
       hls.levels.map((l) =>
         navigator.mediaCapabilities
@@ -605,6 +670,7 @@ void main(){
           .catch(() => true)
       )
     );
+    if (hls !== S.hls) return; // torn down while probing
     let best = -1;
     hls.levels.forEach((l, i) => checks[i] && (best < 0 || l.height > hls.levels[best].height) && (best = i));
     // 1080p H.264 is table stakes; never let an advisory capability probe pin the player to 720p.
@@ -617,6 +683,9 @@ void main(){
     v.volume = prefs.get('vol');
     v.muted = prefs.get('muted');
     v.playbackRate = 1;
+    // Sidecar subtitle tracks. Drop the old episode's ones first: attach() also runs for a re-resolve (edition
+    // switch, HEVC fallback), and stale <track> elements would otherwise pile up across every re-attach.
+    v.querySelectorAll('track').forEach((t) => t.remove());
     for (const s of src.subtitles || []) {
       const t = document.createElement('track');
       Object.assign(t, { kind: 'subtitles', src: s.src, srclang: s.lang, label: s.label || s.lang });
@@ -659,11 +728,12 @@ void main(){
         v._hls = hls; // diagnostics handle
         let recovered = 0;
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (tok !== S.token) return;
+          if (tok !== S.token || hls !== S.hls) return;
           // A previous rendition failed mid-episode (a missing segment on a lower rung). Recover on the top
-          // rendition — the same one Zoko masters as 1080p — instead of losing the episode.
+          // rendition — the same one Zoko masters as 1080p — instead of losing the episode. A manual quality
+          // ceiling still wins: `capForScreen` lowers the rung before we start there.
           if (src.forceTop && hls.levels.length) {
-            const top = hls.levels.reduce((a, b, i) => (b.height > hls.levels[a].height ? i : a), 0);
+            const top = capForScreen();
             hls.startLevel = top;
             hls.currentLevel = top;
             S.startLevel = top;
@@ -678,27 +748,28 @@ void main(){
           const cached = warmedBitrate(url, start || 0);
           let idx = cached ? rates.findIndex((b) => b === cached) : -1;
           if (idx < 0 && rates.length > 1) idx = fastStartIndex(rates, src.segment || 6);
-          // Never start above what this screen will be capped to (the first segment is the latency-critical one).
-          capForScreen();
-          const capH = hls.autoLevelCapping >= 0 ? hls.levels[hls.autoLevelCapping]?.height : Infinity;
-          if (idx >= 0 && hls.levels[idx].height > capH) idx = hls.autoLevelCapping;
+          // Never start above what this screen/decoder/manual pick will be capped to (the first segment is the
+          // latency-critical one). This also re-applies a manual ceiling to the new episode's ladder.
+          const cap = capForScreen();
+          const capH = hls.levels[cap]?.height ?? Infinity;
+          if (idx >= 0 && hls.levels[idx].height > capH) idx = cap;
           // On a fast desktop, skip the soft opening rung entirely: 1080p is the point. The estimate has to
           // clear the top bitrate with headroom, and ABR stays enabled, so a bad estimate still steps down.
-          const topIdx = hls.autoLevelCapping >= 0 ? hls.autoLevelCapping : hls.levels.reduce((a, b, i) => (b.height > hls.levels[a].height ? i : a), 0);
-          if (!matchMedia('(pointer: coarse)').matches && hls.levels[topIdx].height <= 1080 && startEstimate() >= hls.levels[topIdx].bitrate * 1.3) idx = topIdx;
+          if (!matchMedia('(pointer: coarse)').matches && capH <= 1080 && startEstimate() >= (hls.levels[cap]?.bitrate || 0) * 1.3) idx = cap;
           if (idx >= 0) hls.startLevel = idx;
           S.startLevel = idx;
           capForDecoder(hls);
           paintTracks();
           play();
         });
+        // A fresh decoder means fresh track indexes: re-select by language, never by the previous stream's index.
         v.addEventListener('loadedmetadata', () => tok === S.token && S.subsKey && applySubModes(), { once: true });
-        hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => tok === S.token && pickDefaultSubs());
-        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => tok === S.token && pickDefaultAudio());
-        hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, () => tok === S.token && bindTextTracks());
-        hls.on(Hls.Events.LEVEL_SWITCHED, () => S.panel === 'settings' && renderPanel());
+        hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => tok === S.token && hls === S.hls && pickDefaultSubs());
+        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => tok === S.token && hls === S.hls && pickDefaultAudio());
+        hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, () => tok === S.token && hls === S.hls && bindTextTracks());
+        hls.on(Hls.Events.LEVEL_SWITCHED, () => tok === S.token && hls === S.hls && S.panel === 'settings' && renderPanel());
         hls.on(Hls.Events.ERROR, (_, d) => {
-          if (tok !== S.token) return;
+          if (tok !== S.token || hls !== S.hls) return;
           // The HEVC ladder is an optimisation: any fatal problem with it (missing playlist, a decoder that
           // over-promised) silently restarts on the universal H.264 ladder at the same position.
           const codecTrouble = d.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR || d.details === Hls.ErrorDetails.BUFFER_ADD_CODEC_ERROR;
@@ -1052,17 +1123,33 @@ void main(){
     }
     applySubModes();
     const chosen = subOptions().find((o) => o.key === key);
-    if (remember) prefs.set('subs', chosen ? lang2(chosen.lang) : 'off');
+    if (remember) {
+      // Subtitle choice persists by language, not by track index: the next episode's manifest may order its
+      // languages differently. 'off' is a choice too and must survive the episode change. A track with no
+      // language tag (a rare provider quirk) keeps whatever preference was already saved.
+      const lang = chosen ? langOf(chosen) : 'off';
+      if (lang) {
+        S.subsLang = lang;
+        prefs.set('subs', lang);
+      }
+    }
     el.classList.toggle('has-subs', !!chosen);
     subsEl.textContent = '';
     bindTextTracks();
   }
 
+  // In dub, an un-chosen subtitle stays "no preference" (no sidecars over English audio); the last explicit
+  // choice still persists as S.subsLang and wins.
+  const subtitleWanted = () => (S.subsLang != null ? S.subsLang : S.edition === 'dub' ? 'off' : prefs.get('subs'));
+
+  // Restore the viewer's subtitle language against *this* stream's tracks. Falls back to English when the saved
+  // language isn't in this episode; an explicit "Off" stays off.
   function pickDefaultSubs() {
-    const want = prefs.get('subs');
     const opts = subOptions();
+    // The manifest's own subtitle renditions may not have arrived yet (sidecars only). Keep the choice pending and
+    // re-run on SUBTITLE_TRACKS_UPDATED; until then show no cues rather than the wrong language.
     if (!opts.length) return;
-    const pick = want === 'off' ? null : opts.find((o) => lang2(o.lang) === want) || opts.find((o) => lang2(o.lang) === 'en');
+    const pick = pickSubtitles(opts, subtitleWanted());
     setSubs(pick?.key || null, false);
   }
 
@@ -1099,7 +1186,7 @@ void main(){
     if (S.hls?.audioTracks?.length) {
       const seen = new Set();
       return S.hls.audioTracks
-        .map((t, i) => ({ i, label: t.name || t.lang, lang: t.lang, on: S.hls.audioTrack === i }))
+        .map((t, i) => ({ i, label: t.name || t.lang, lang: t.lang, name: t.name, on: S.hls.audioTrack === i }))
         .filter((o) => {
           const k = `${o.label}|${o.lang}`;
           if (seen.has(k)) return false;
@@ -1115,10 +1202,15 @@ void main(){
     if (S.hls) S.hls.audioTrack = i;
     else if (v.audioTracks) [...v.audioTracks].forEach((t, k) => (t.enabled = k === i));
     const o = audioOptions().find((x) => x.i === i);
-    if (remember && o) {
-      const lang = lang2(o.lang);
-      prefs.set('audio', lang);
-      if (S.src?.provider === 'anizone') {
+    if (o) {
+      // The choice is a language, applied again on every new stream; the track index only means anything here.
+      const lang = langOf(o);
+      // Don't let a placeholder track (no language tag) wipe a real preference such as "ja".
+      if (remember && lang) {
+        prefs.set('audio', lang);
+        S.audioLang = lang;
+      }
+      if (remember && lang && S.src?.provider === 'anizone') {
         const edition = lang === 'en' ? 'dub' : 'sub';
         S.edition = edition;
         prefs.set('edition', edition);
@@ -1127,15 +1219,18 @@ void main(){
   }
 
   // Zoko serves dub and sub as separate streams, not alternate audio renditions: switching editions means
-  // resolving the other track and re-attaching at the same position.
+  // resolving the other track and re-attaching at the same position. The quality ceiling and subtitle language
+  // are session state, so they're re-applied by attach()/paintTracks() on the new stream rather than copied over.
   async function setEdition(edition) {
     if (!S.src?.zoko || (edition !== 'sub' && edition !== 'dub') || edition === S.edition) return;
     const tok = S.token;
+    const stok = ++S.srcTok; // the newest resolution wins; a late answer from a stale one is dropped below
     const wasPlaying = !v.paused;
     const wasState = el.dataset.state;
     el.dataset.state = 'loading';
     const next = await sourceFor(S.m, S.ep, edition);
-    if (tok !== S.token) return;
+    // Discard a resolution that landed after a newer episode/edition request (or after leaving the player).
+    if (tok !== S.token || stok !== S.srcTok) return;
     if (!next) {
       el.dataset.state = wasState || 'ready';
       pill(edition === 'dub' ? 'English dub isn’t available for this episode.' : 'Japanese audio isn’t available for this episode.');
@@ -1144,11 +1239,15 @@ void main(){
     const at = v.currentTime || 0;
     S.edition = edition;
     prefs.set('edition', edition);
+    // The viewer asked for the dub, so the audio preference is English; for sub it's the Japanese track they
+    // were on. Recording it makes the next episode open in the edition they last chose.
+    S.audioLang = edition === 'dub' ? 'en' : 'ja';
     S.src = next;
+    S.subsKey = null; // the new stream has its own track indexes; the language in S.subsLang restores the choice
     S.hevcFailed = false;
     teardown();
     await attach(next, at, tok);
-    if (tok !== S.token) return;
+    if (tok !== S.token || stok !== S.srcTok) return;
     if (wasPlaying) v.play().catch(() => {});
     if (S.panel === 'audio') renderPanel();
   }
@@ -1157,9 +1256,11 @@ void main(){
     const opts = audioOptions();
     // Zoko exposes one audio rendition per stream, so its edition decides the language. AniZone carries every
     // language in the same manifest; the viewer's audio choice is the edition.
-    const want = S.edition === 'dub' ? 'en' : prefs.get('audio');
-    const o = opts.find((x) => lang2(x.lang) === want);
-    if (o && !o.on) setAudio(o.i, false);
+    const want = S.edition === 'dub' ? 'en' : S.audioLang || prefs.get('audio');
+    const o = pickAudio(opts, want);
+    // No match this episode: keep the preference and leave the manifest's own rendition selected (the next episode
+    // may carry it), rather than silently substituting a different language.
+    if (o) setAudio(o.i, false);
   }
 
   function qualityOptions() {
@@ -1177,6 +1278,26 @@ void main(){
     pickDefaultAudio();
     pickDefaultSubs();
     if (S.panel) renderPanel();
+  }
+
+  // A manual pick is the *ceiling*, not a pin: ABR still runs underneath it (a slow connection drops a rung
+  // within the cap), and the screen/decoder bounds can lower it further. Only "Auto" clears it for the session.
+  function setQuality(i) {
+    if (!S.hls?.levels?.length) return;
+    if (i < 0) {
+      S.qualityCap = null;
+      prefs.set('quality', null);
+    } else {
+      const l = S.hls.levels[i] || S.hls.levels[0];
+      S.qualityCap = l.height || null;
+      prefs.set('quality', S.qualityCap);
+    }
+    // Never leave hls.js in manual-level mode: that would bypass the cap logic entirely and, worse, survive
+    // an episode change as a stale level index. `autoLevelCapping` below is the only handbrake — ABR then picks a
+    // rung at or under it on its next decision, without an interrupting flush.
+    if (S.hls.manualLevel !== -1) S.hls.currentLevel = -1;
+    capForScreen();
+    renderPanel();
   }
 
   /* ---------- Panels (episodes, audio & subtitles, settings) ---------- */
@@ -1225,13 +1346,14 @@ void main(){
       const subs = subOptions();
       const auds = audioOptions();
       const size = prefs.get('size');
+      const currentAudio = S.hls ? S.hls.audioTrack : [...(v.audioTracks || [])].findIndex((t) => t.enabled);
       p.innerHTML = `<div class="wp-cols">
         <section><h3>Audio</h3><ul>${
           S.src?.zoko
             ? `<li><button class="wp-opt ${S.edition !== 'dub' ? 'on' : ''}" data-edition="sub">${icon('check')}Japanese · Subtitled</button></li>
                <li><button class="wp-opt ${S.edition === 'dub' ? 'on' : ''}" data-edition="dub">${icon('check')}English · Dub</button></li>`
             : auds.length
-              ? auds.map((o) => `<li><button class="wp-opt ${o.on ? 'on' : ''}" data-audio="${o.i}">${icon('check')}${esc(o.label)}</button></li>`).join('')
+              ? auds.map((o) => `<li><button class="wp-opt ${o.i === currentAudio ? 'on' : ''}" data-audio="${o.i}">${icon('check')}${esc(o.label)}</button></li>`).join('')
               : `<li><span class="wp-opt on">${icon('check')}Original</span></li>`
         }</ul></section>
         <section><h3>Subtitles</h3><ul>
@@ -1242,9 +1364,16 @@ void main(){
         </section></div>`;
     } else if (S.panel === 'settings') {
       const qs = qualityOptions();
-      const auto = S.hls?.autoLevelEnabled;
+      // "Auto" is the active row whenever no manual ceiling is set — even though ABR keeps choosing the rung.
+      // A manual pick highlights the rung that actually implements the ceiling on *this* ladder, so an episode
+      // whose ladder lacks the exact chosen height (a choice the old stream offered) still shows the truth.
+      const auto = !S.qualityCap;
       const cur = S.hls?.levels?.[S.hls.currentLevel];
       const curLabel = cur ? qs.find((x) => S.hls.levels[x.i].height === cur.height)?.label : '';
+      // Highlight the viewer's pick where this ladder offers it; otherwise the rung that implements the ceiling.
+      const chosenQ = S.qualityCap ? qs.find((x) => S.hls.levels[x.i].height === S.qualityCap) : null;
+      const capLevel = !auto && S.hls ? S.hls.levels[S.levelCap] : null;
+      const capLabel = chosenQ?.label || (capLevel ? qs.find((x) => S.hls.levels[x.i].height === capLevel.height)?.label : '');
       p.innerHTML = `<div class="wp-cols">
         <section><h3>Playback speed</h3><ul>${SPEEDS.map((s) => `<li><button class="wp-opt ${v.playbackRate === s ? 'on' : ''}" data-speed="${s}">${icon('check')}${s === 1 ? 'Normal' : s + '×'}</button></li>`).join('')}</ul>
           <h3 class="wp-sub-h">Picture</h3><ul><li><button class="wp-opt ${prefs.get('ambient') ? 'on' : ''}" data-ambient>${icon('check')}Ambient light</button></li><li><button class="wp-opt ${prefs.get('clarity') ? 'on' : ''}" data-clarity>${icon('check')}YORU Clarity</button></li><li><button class="wp-opt ${prefs.get('motion') ? 'on' : ''}" data-motion>${icon('check')}Motion 60 <small>interpolated</small></button></li></ul></section>
@@ -1252,7 +1381,7 @@ void main(){
           qs.length
             ? `<section><h3>Quality</h3><ul>
           <li><button class="wp-opt ${auto ? 'on' : ''}" data-q="-1">${icon('check')}Auto${auto && curLabel ? ` <small>${curLabel}${S.hls.levels[S.hls.currentLevel]?.bitrate ? ` · ${(S.hls.levels[S.hls.currentLevel].bitrate / 1e6).toFixed(1)} Mbps` : ''}</small>` : ''}</button></li>
-          ${qs.map((o) => `<li><button class="wp-opt ${!auto && S.hls.currentLevel === o.i ? 'on' : ''}" data-q="${o.i}">${icon('check')}${o.label}${o.bitrate ? ` <small>${(o.bitrate / 1e6).toFixed(1)} Mbps</small>` : ''}${o.hd ? ' <b class="hd">HD</b>' : ''}</button></li>`).join('')}
+          ${qs.map((o) => `<li><button class="wp-opt ${!auto && o.label === capLabel ? 'on' : ''}" data-q="${o.i}">${icon('check')}${o.label}${o.bitrate ? ` <small>${(o.bitrate / 1e6).toFixed(1)} Mbps</small>` : ''}${o.hd ? ' <b class="hd">HD</b>' : ''}</button></li>`).join('')}
         </ul></section>`
             : ''
         }</div>`;
@@ -1587,7 +1716,7 @@ void main(){
     if (!S.hls && S.src) fail('This episode can’t play right now.', true);
   });
   v.addEventListener('enterpictureinpicture', () => { el.classList.add('pip'); clarity.set(false); });
-  v.addEventListener('leavepictureinpicture', () => { el.classList.remove('pip'); clarity.set(prefs.get('clarity')); });
+  v.addEventListener('leavepictureinpicture', () => { el.classList.remove('pip'); clarity.set(prefs.get('clarity')); capForScreen(); });
 
   /* ---------- Pointer / touch ---------- */
 
@@ -1681,8 +1810,7 @@ void main(){
       return renderPanel();
     }
     if (b.dataset.q !== undefined) {
-      S.hls.currentLevel = Number(b.dataset.q);
-      return renderPanel();
+      return setQuality(Number(b.dataset.q));
     }
     if (b.dataset.go) {
       const id = Number(b.dataset.go);

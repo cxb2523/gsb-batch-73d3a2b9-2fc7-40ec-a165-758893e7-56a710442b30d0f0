@@ -13,6 +13,9 @@ trailer{id site} nextAiringEpisode{episode airingAt timeUntilAiring}`;
 
 const inflight = new Map();
 
+// A harness (or an offline demo) can answer title details without sending anything to AniList.
+const detailHook = (id) => (typeof globalThis.YORU_DETAIL === 'function' ? globalThis.YORU_DETAIL(id) : null);
+
 function hash(str) {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
@@ -169,6 +172,8 @@ export async function recommendationsFor(id) {
 }
 
 export async function detail(id) {
+  const forced = detailHook(id);
+  if (forced) return forced;
   const data = await gql(
     `query($id:Int){Media(id:$id){${CARD} isAdult description source countryOfOrigin endDate{year month day}
       studios(isMain:true){nodes{name}}

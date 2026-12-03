@@ -85,6 +85,13 @@ function zokoId(m) {
  * Resolves to { src, type, intro?, credits?, subtitles?, zoko, track } or null when unavailable.
  */
 export async function sourceFor(m, n = 1, track = 'sub') {
+  // A harness (or an offline demo) can supply streams directly. Same shape as a catalogue entry, so nothing
+  // downstream needs to know the source changed.
+  const hook = globalThis.YORU_SOURCE_FOR;
+  if (typeof hook === 'function') {
+    const forced = await hook(m, n, track).catch(() => null);
+    if (forced) return forced;
+  }
   const lic = catalog[m?.id]?.episodes?.[n];
   if (lic?.src) return { type: /\.m3u8(\?|$)/.test(lic.src) ? 'hls' : 'file', ...lic };
   if (!m || n < 1 || n > Math.max(airedCount(m), 0)) return null;

@@ -12,7 +12,19 @@ import {
   FolderOpen,
 } from 'lucide-react';
 import { useRouter } from '../router';
-import { listVideos, getVideo, saveVideo, deleteVideo, StoredVideoMeta } from '../utils/videoStorage';
+import {
+  listVideos,
+  getVideo,
+  saveVideo,
+  deleteVideo,
+  probeVideoDuration,
+  StoredVideoMeta,
+} from '../utils/videoStorage';
+import {
+  createLibraryImportRequest,
+  getDefaultTrimRange,
+  queueStudioImport,
+} from '../utils/videoImport';
 import VideoPlayer from './VideoPlayer';
 
 interface StoredVideo {
@@ -57,24 +69,6 @@ function isVideoFile(file: File) {
   return SUPPORTED_VIDEO_FORMATS.includes(file.type) || VIDEO_EXTENSIONS.includes(ext);
 }
 
-function getVideoDurationFromFile(file: File): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const video = document.createElement('video');
-    video.preload = 'metadata';
-    video.src = url;
-    video.onloadedmetadata = () => {
-      const duration = video.duration || 0;
-      URL.revokeObjectURL(url);
-      resolve(duration);
-    };
-    video.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('Failed to load video metadata'));
-    };
-  });
-}
-
 function formatFileSize(bytes: number) {
   if (bytes === 0) return '0 B';
   const k = 1024;
@@ -110,11 +104,13 @@ function VideoCard({
   onPlay,
   onDelete,
   deleting,
+  opening,
 }: {
   video: StoredVideo;
   onPlay: (video: StoredVideo) => void;
   onDelete: (id: string, e: React.MouseEvent) => void;
   deleting: boolean;
+  opening: boolean;
 }) {
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [loadingThumb, setLoadingThumb] = useState(true);
@@ -182,9 +178,18 @@ function VideoCard({
         )}
         <div className="absolute inset-0 flex items-center justify-center bg-black/30 group-hover:bg-black/10 transition-colors">
           <div className="w-14 h-14 rounded-full bg-black/60 backdrop-blur-sm flex items-center justify-center group-hover:scale-110 group-hover:bg-[var(--accent-main)] transition-all duration-300">
-            <Play className="w-7 h-7 text-white ml-0.5" fill="white" />
+            {opening ? (
+              <Loader2 className="w-7 h-7 text-white animate-spin" />
+            ) : (
+              <Play className="w-7 h-7 text-white ml-0.5" fill="white" />
+            )}
           </div>
         </div>
+        {opening && (
+          <div className="absolute inset-0 bg-black/40 flex items-center justify-center" aria-busy="true">
+            <span className="sr-only">Opening video…</span>
+          </div>
+        )}
         {video.duration > 0 && (
           <div className="absolute bottom-2 right-2 bg-black/75 backdrop-blur-sm text-white text-xs px-2 py-0.5 rounded-md font-mono">
             {formatDuration(video.duration)}
@@ -222,45 +227,100 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
   const { navigate } = useRouter();
   const [videos, setVideos] = useState<StoredVideo[]>([]);
   const [loading, setLoading] = useState(true);
-  const [selectedVideo, setSelectedVideo] = useState<StoredVideo | null>(null);
+  // The open player session. It uniquely owns its objectUrl until closePlayer()
+  // revokes it — no other code path may revoke that URL.
+  const [playerSession, setPlayerSession] = useState<{
+    id: string;
+    name: string;
+    duration: number;
+    objectUrl: string;
+  } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const objectUrlsRef = useRef<Set<string>>(new Set());
+  // Monotonic token so a slow earlier open/import can never overwrite a newer one.
+  const loadSeqRef = useRef(0);
+  // Mirror of the open session so the unmount cleanup can release its URL.
+  const playerSessionRef = useRef<typeof playerSession>(null);
 
-  const trackUrl = useCallback((url: string) => {
-    objectUrlsRef.current.add(url);
-    return url;
+  const closePlayer = useCallback(() => {
+    setPlayerSession((current) => {
+      if (current?.objectUrl) {
+        URL.revokeObjectURL(current.objectUrl);
+      }
+      return null;
+    });
   }, []);
 
-  const revokeUrl = useCallback((url: string) => {
-    URL.revokeObjectURL(url);
-    objectUrlsRef.current.delete(url);
-  }, []);
+  // Safety net: revoke any still-open player URL when leaving the screen.
+  useEffect(() => {
+    playerSessionRef.current = playerSession;
+  }, [playerSession]);
 
   useEffect(() => {
     return () => {
-      objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-      objectUrlsRef.current.clear();
+      if (playerSessionRef.current?.objectUrl) {
+        URL.revokeObjectURL(playerSessionRef.current.objectUrl);
+      }
     };
   }, []);
+
+  /**
+   * Open the player for a Blob already in memory. Creates exactly one object
+   * URL, owned by the player session; any previously open session is closed
+   * (and its URL revoked) first. The seq guard prevents a slow earlier load
+   * from clobbering a newer selection.
+   */
+  const openSessionForBlob = useCallback(
+    (id: string, name: string, duration: number, blob: Blob, seq?: number) => {
+      // A newer selection already started: never create a URL for a stale load.
+      if (seq !== undefined && seq !== loadSeqRef.current) return;
+
+      const objectUrl = URL.createObjectURL(blob);
+      setPlayerSession((current) => {
+        if (current?.objectUrl) {
+          URL.revokeObjectURL(current.objectUrl);
+        }
+        return { id, name, duration, objectUrl };
+      });
+    },
+    []
+  );
 
   const loadVideos = useCallback(async () => {
     try {
       setLoading(true);
       const storedVideos = await listVideos();
-      setVideos(
-        storedVideos.map((video: StoredVideoMeta) => ({
-          id: video.id,
-          name: video.name,
-          size: video.size,
-          type: video.type,
-          duration: 0,
-          uploadedAt: video.createdAt,
-        }))
-      );
+      const entries: StoredVideo[] = storedVideos.map((video: StoredVideoMeta) => ({
+        id: video.id,
+        name: video.name,
+        size: video.size,
+        type: video.type,
+        duration: 0,
+        uploadedAt: video.createdAt,
+      }));
+      setVideos(entries);
+
+      // Durations are not stored alongside metadata, so measure them lazily.
+      // Each probe creates/releases its own URL; failures simply leave the
+      // duration hidden rather than breaking the whole list.
+      entries.forEach((entry) => {
+        getVideo(entry.id)
+          .then((stored) => {
+            if (!stored) return;
+            return probeVideoDuration(stored.blob).then((duration) => {
+              setVideos((prev) =>
+                prev.map((v) => (v.id === entry.id ? { ...v, duration } : v)),
+              );
+            });
+          })
+          .catch(() => {
+            /* duration badge stays hidden for unreadable videos */
+          });
+      });
     } catch (err) {
       console.error('Failed to load videos:', err);
       setError('Could not load your saved videos.');
@@ -288,8 +348,13 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
 
       setImporting(true);
       try {
-        const duration = await getVideoDurationFromFile(file);
+        // Probe before saving: an undecodable file must not enter the library.
+        // probeVideoDuration owns and releases its own temporary URL.
+        const duration = await probeVideoDuration(file);
+        const seq = ++loadSeqRef.current;
         const meta = await saveVideo(file);
+        if (seq !== loadSeqRef.current) return; // a newer import superseded this one
+
         const entry: StoredVideo = {
           id: meta.id,
           name: meta.name,
@@ -301,18 +366,17 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
         setVideos((prev) => [entry, ...prev.filter((v) => v.id !== meta.id)]);
 
         if (autoPlay) {
-          const url = trackUrl(URL.createObjectURL(file));
-          setSelectedVideo({ ...entry, url });
+          openSessionForBlob(meta.id, entry.name, duration, file, seq);
         }
       } catch (err) {
         console.error('Failed to import video:', err);
-        setError('Failed to add video. Please try again.');
+        setError('This video could not be read or decoded. Please try a different file.');
       } finally {
         setImporting(false);
         if (fileInputRef.current) fileInputRef.current.value = '';
       }
     },
-    [trackUrl]
+    [openSessionForBlob]
   );
 
   useEffect(() => {
@@ -321,22 +385,53 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
     }
   }, [openedFile, onFileProcessed, importFile]);
 
-  const handlePlay = async (video: StoredVideo) => {
-    setError(null);
-    try {
-      const stored = await getVideo(video.id);
-      if (!stored) {
-        setError('Video not found. It may have been removed.');
-        await loadVideos();
-        return;
+  const handlePlay = useCallback(
+    async (video: StoredVideo) => {
+      setError(null);
+      const seq = ++loadSeqRef.current;
+      setOpeningId(video.id);
+      try {
+        const stored = await getVideo(video.id);
+        if (seq !== loadSeqRef.current) return; // a newer selection superseded this one
+        if (!stored) {
+          setError('Video not found. It may have been removed.');
+          await loadVideos();
+          return;
+        }
+        const duration =
+          video.duration > 0
+            ? video.duration
+            : await probeVideoDuration(stored.blob).catch(() => 0);
+        if (seq !== loadSeqRef.current) return;
+        openSessionForBlob(video.id, video.name, duration, stored.blob, seq);
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        console.error('Failed to open video:', err);
+        setError('This video could not be opened. It may be corrupted or use an unsupported codec.');
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setOpeningId(null);
+        }
       }
-      const url = trackUrl(URL.createObjectURL(stored.blob));
-      setSelectedVideo({ ...video, url });
-    } catch (err) {
-      console.error('Failed to open video:', err);
-      setError('Failed to open video. Please try again.');
-    }
-  };
+    },
+    [loadVideos, openSessionForBlob]
+  );
+
+  const handleImportToStudio = useCallback(() => {
+    if (!playerSession) return;
+    const range = getDefaultTrimRange(playerSession.duration);
+    const request = createLibraryImportRequest({
+      videoId: playerSession.id,
+      name: playerSession.name,
+      duration: playerSession.duration,
+      startTime: range.startTime,
+      endTime: range.endTime,
+    });
+    // The player URL stays owned and managed here; Studio loads its own copy of
+    // the Blob from IndexedDB and creates/releases its own object URL.
+    queueStudioImport(request);
+    navigate('/studio');
+  }, [playerSession, navigate]);
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -346,10 +441,13 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
       setDeletingId(id);
       await deleteVideo(id);
       setVideos((prev) => prev.filter((v) => v.id !== id));
-      if (selectedVideo?.id === id) {
-        if (selectedVideo.url) revokeUrl(selectedVideo.url);
-        setSelectedVideo(null);
-      }
+      setPlayerSession((current) => {
+        if (current?.id === id) {
+          if (current.objectUrl) URL.revokeObjectURL(current.objectUrl);
+          return null;
+        }
+        return current;
+      });
     } catch (err) {
       console.error('Failed to delete video:', err);
       setError('Failed to delete video. Please try again.');
@@ -372,17 +470,17 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
 
   const totalSize = videos.reduce((sum, v) => sum + v.size, 0);
 
-  if (selectedVideo?.url) {
+  if (playerSession) {
     return (
       <div className="min-h-screen py-4 pb-24">
         <div className="container-app mx-auto">
           <VideoPlayer
-            videoUrl={selectedVideo.url}
-            videoName={selectedVideo.name}
-            onClose={() => {
-              if (selectedVideo.url) revokeUrl(selectedVideo.url);
-              setSelectedVideo(null);
-            }}
+            videoUrl={playerSession.objectUrl}
+            videoName={playerSession.name}
+            videoId={playerSession.id}
+            knownDuration={playerSession.duration}
+            onImportToStudio={handleImportToStudio}
+            onClose={closePlayer}
             autoPlay
             className="w-full aspect-video rounded-2xl overflow-hidden"
           />
@@ -554,6 +652,7 @@ export default function LocalVideos({ openedFile, onFileProcessed }: LocalVideos
                 onPlay={handlePlay}
                 onDelete={handleDelete}
                 deleting={deletingId === video.id}
+                opening={openingId === video.id}
               />
             ))}
 

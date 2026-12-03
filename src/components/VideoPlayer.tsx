@@ -20,12 +20,27 @@ import {
   SkipForward,
 } from 'lucide-react';
 import { useRouter } from '../router';
+import {
+  createLibraryImportRequest,
+  getDefaultTrimRange,
+  queueStudioImport,
+} from '../utils/videoImport';
+import { useSettings } from '../contexts/SettingsContext';
 
 type ViewOrientation = 'landscape' | 'portrait';
 
 interface VideoPlayerProps {
   videoUrl: string;
   videoName?: string;
+  /** IndexedDB id when playing a video from the local library. */
+  videoId?: string;
+  /** Duration already measured by the caller, used until metadata loads. */
+  knownDuration?: number;
+  /**
+   * Optional override for the "import to Studio" action. When omitted the
+   * player uses the shared library import path.
+   */
+  onImportToStudio?: () => void;
   onClose?: () => void;
   autoPlay?: boolean;
   className?: string;
@@ -68,11 +83,15 @@ function formatTime(seconds: number) {
 export default function VideoPlayer({
   videoUrl,
   videoName,
+  videoId,
+  knownDuration = 0,
+  onImportToStudio,
   onClose,
   autoPlay = false,
   className = '',
 }: VideoPlayerProps) {
   const { navigate } = useRouter();
+  const { settings } = useSettings();
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -84,10 +103,11 @@ export default function VideoPlayer({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [duration, setDuration] = useState(knownDuration);
   const [buffered, setBuffered] = useState(0);
   const [showControls, setShowControls] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isLooping, setIsLooping] = useState(false);
   const [viewOrientation, setViewOrientation] = useState<ViewOrientation>('landscape');
   const [showVolumeSlider, setShowVolumeSlider] = useState(false);
@@ -238,18 +258,29 @@ export default function VideoPlayer({
   };
 
   const handleImportToStudio = () => {
-    const video = videoRef.current;
-    if (!video || !videoUrl) return;
+    if (loadError) return;
 
-    const videoData = {
-      url: videoUrl,
-      duration: duration || video.duration || 0,
-      startTime: 0,
-      endTime: 0,
+    // A caller may supply its own import action; otherwise use the single
+    // shared import path. Never hand the live blob: URL across pages — Studio
+    // re-opens the Blob from IndexedDB via the video id and owns its own URL.
+    if (onImportToStudio) {
+      onImportToStudio();
+      return;
+    }
+    if (!videoId) return;
+
+    const realDuration = duration || videoRef.current?.duration || knownDuration || 0;
+    if (!Number.isFinite(realDuration) || realDuration <= 0) return;
+
+    const initialRange = getDefaultTrimRange(realDuration, settings.duration);
+    const request = createLibraryImportRequest({
+      videoId,
       name: videoName || 'Imported Video',
-    };
-
-    sessionStorage.setItem('importedVideoData', JSON.stringify(videoData));
+      duration: realDuration,
+      startTime: initialRange.startTime,
+      endTime: initialRange.endTime,
+    });
+    queueStudioImport(request);
     navigate('/studio');
   };
 
@@ -346,9 +377,19 @@ export default function VideoPlayer({
     const video = videoRef.current;
     if (!video) return;
 
+    // A new source always starts from a clean state — a failure on a previous
+    // video must never leave an error or spinner stuck on the next one.
+    setLoadError(null);
+    setIsLoading(true);
+    setCurrentTime(0);
+    setBuffered(0);
+
     const updateTime = () => setCurrentTime(video.currentTime);
     const updateDuration = () => {
-      setDuration(video.duration);
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        setDuration(video.duration);
+      }
+      setLoadError(null);
       setIsLoading(false);
     };
     const updateBuffer = () => {
@@ -360,7 +401,18 @@ export default function VideoPlayer({
     const handlePause = () => setIsPlaying(false);
     const handleEnded = () => setIsPlaying(false);
     const handleWaiting = () => setIsLoading(true);
-    const handleCanPlay = () => setIsLoading(false);
+    const handleCanPlay = () => {
+      setLoadError(null);
+      setIsLoading(false);
+    };
+    const handleError = () => {
+      // The media could not be loaded/decoded — surface it and clear the
+      // spinner so the user is never stranded on a perpetual loading state.
+      setIsLoading(false);
+      setLoadError(
+        'This video cannot be played. It may be corrupted or use an unsupported codec.',
+      );
+    };
     const handleEnterPiP = () => setIsInPiP(true);
     const handleLeavePiP = () => setIsInPiP(false);
 
@@ -376,13 +428,18 @@ export default function VideoPlayer({
     video.addEventListener('ended', handleEnded);
     video.addEventListener('waiting', handleWaiting);
     video.addEventListener('canplay', handleCanPlay);
+    video.addEventListener('error', handleError);
     video.addEventListener('enterpictureinpicture', handleEnterPiP);
     video.addEventListener('leavepictureinpicture', handleLeavePiP);
 
     setIsPiPSupported(document.pictureInPictureEnabled && 'requestPictureInPicture' in video);
 
     if (autoPlay) {
-      video.play().catch(console.error);
+      video.play().catch(() => {
+        // Autoplay can be blocked; that is not a decode error, so stay on the
+        // ready-to-play state instead of showing an error.
+        setIsPlaying(false);
+      });
     }
 
     return () => {
@@ -394,10 +451,29 @@ export default function VideoPlayer({
       video.removeEventListener('ended', handleEnded);
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('canplay', handleCanPlay);
+      video.removeEventListener('error', handleError);
       video.removeEventListener('enterpictureinpicture', handleEnterPiP);
       video.removeEventListener('leavepictureinpicture', handleLeavePiP);
     };
   }, [autoPlay, videoUrl, volume, playbackRate, isLooping]);
+
+  // Backstop: if neither a ready nor an error event ever arrives, do not leave
+  // the spinner up forever — report a visible error and return control.
+  useEffect(() => {
+    if (!isLoading || loadError) return;
+    const video = videoRef.current;
+    if (!video || video.readyState >= 2) {
+      setIsLoading(false);
+      return;
+    }
+    const timeout = window.setTimeout(() => {
+      if (videoRef.current && videoRef.current.readyState < 2) {
+        setIsLoading(false);
+        setLoadError('The video is taking too long to load. Please try another one.');
+      }
+    }, 15000);
+    return () => window.clearTimeout(timeout);
+  }, [videoUrl, isLoading, loadError]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -472,7 +548,7 @@ export default function VideoPlayer({
 
       {/* Loading spinner */}
       <AnimatePresence>
-        {isLoading && (
+        {isLoading && !loadError && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -480,6 +556,38 @@ export default function VideoPlayer({
             className="absolute inset-0 flex items-center justify-center bg-black/40 z-20 pointer-events-none"
           >
             <Loader2 className="w-10 h-10 text-white animate-spin" aria-hidden />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Decode / load error — keeps the user in an actionable state */}
+      <AnimatePresence>
+        {loadError && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            role="alert"
+            className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-4 bg-black/85 px-6 text-center"
+          >
+            <div className="w-14 h-14 rounded-full bg-red-500/15 border border-red-500/40 flex items-center justify-center">
+              <X className="w-7 h-7 text-red-400" />
+            </div>
+            <p className="text-white text-sm sm:text-base font-semibold max-w-sm">{loadError}</p>
+            <div className="flex items-center gap-3">
+              {onClose && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClose();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-[var(--accent-main)] text-[var(--accent-contrast)] text-sm font-semibold hover:opacity-95 transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  Back to videos
+                </button>
+              )}
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -550,6 +658,7 @@ export default function VideoPlayer({
                 className={controlBtnClass}
                 aria-label="Import to Studio to trim"
                 title="Import to Studio"
+                disabled={isLoading || Boolean(loadError)}
               >
                 <Scissors className="w-5 h-5 text-white" />
               </button>

@@ -10,6 +10,12 @@ import { useSettings, QualityPreference, SizePreference, FormatPreference } from
 import SEO from './SEO';
 import JSONLD from './JSONLD';
 import { Settings, ChevronDown, ChevronUp, Film } from 'lucide-react';
+import { getVideo } from '../utils/videoStorage';
+import {
+  consumeQueuedStudioImport,
+  STUDIO_IMPORT_EVENT,
+  StudioImportRequest,
+} from '../utils/videoImport';
 
 type StepType = 'upload' | 'trim' | 'text' | 'preview';
 type UploadPhase = 'select' | 'configure';
@@ -49,6 +55,12 @@ export default function Studio() {
   const [pendingFileName, setPendingFileName] = useState('');
   const [trimMethod, setTrimMethod] = useState<TrimMethod>('manual');
   const videoUrlRef = useRef<string>('');
+  // Monotonic token: a metadata load from an older request must never overwrite
+  // a newer import (covers rapid back-to-back video switches).
+  const loadSeqRef = useRef(0);
+  // Trim range carried in by the import request, kept separate from measured
+  // metadata so loadedmetadata cannot reset the user's chosen in/out points.
+  const carriedTrimRef = useRef<{ startTime: number; endTime: number } | null>(null);
 
   const [videoData, setVideoData] = useState<VideoData>({
     url: '',
@@ -70,17 +82,77 @@ export default function Studio() {
     [settings.duration]
   );
 
+  /** Revoke the URL Studio currently owns, if any. */
+  const releaseVideoUrl = useCallback(() => {
+    if (videoUrlRef.current) {
+      URL.revokeObjectURL(videoUrlRef.current);
+      videoUrlRef.current = '';
+    }
+  }, []);
+
+  /**
+   * Resolve the trim range to seed the editor with. A carried selection (chosen
+   * before import) is kept whenever it is valid for the measured duration;
+   * otherwise the shared default range is used. This is the only place metadata
+   * loading can set in/out points, so it never clobbers a user selection.
+   */
+  const resolveTrimRange = useCallback(
+    (duration: number, carried: { startTime: number; endTime: number } | null) => {
+      if (
+        carried &&
+        Number.isFinite(carried.startTime) &&
+        Number.isFinite(carried.endTime) &&
+        carried.startTime >= 0 &&
+        carried.endTime > carried.startTime &&
+        carried.endTime <= duration + 0.05
+      ) {
+        return { startTime: carried.startTime, endTime: carried.endTime };
+      }
+      return { startTime: 0, endTime: getDefaultEndTime(duration) };
+    },
+    [getDefaultEndTime]
+  );
+
   const loadVideoMetadata = useCallback(
-    (file: File | undefined, url: string, onComplete: (duration: number) => void) => {
+    (file: File | undefined, url: string, seq: number) => {
       const video = document.createElement('video');
-      video.src = url;
+      video.preload = 'metadata';
+
+      const detach = () => {
+        video.onloadedmetadata = null;
+        video.onerror = null;
+        video.removeAttribute('src');
+        video.load();
+      };
+
+      const fail = (message: string) => {
+        if (seq !== loadSeqRef.current) return;
+        window.clearTimeout(timeout);
+        detach();
+        // This token is spent: the outer import catch (if any) becomes a no-op.
+        loadSeqRef.current += 1;
+        carriedTrimRef.current = null;
+        setConfigureError(message);
+        setIsVideoLoading(false);
+        releaseVideoUrl();
+      };
+
+      // Backstop for sources that never fire either metadata or error, so the
+      // configure screen can never get stuck on its loading spinner.
+      const timeout = window.setTimeout(() => {
+        fail('The video is taking too long to load. Please try another one.');
+      }, 15000);
 
       video.onloadedmetadata = () => {
+        if (seq !== loadSeqRef.current) return; // superseded by a newer import
+        window.clearTimeout(timeout);
+
+        if (!Number.isFinite(video.duration) || video.duration <= 0) {
+          fail('Video reports no usable duration. Please try another file.');
+          return;
+        }
         if (video.duration < 3) {
-          setConfigureError('Video must be at least 3 seconds long.');
-          setIsVideoLoading(false);
-          URL.revokeObjectURL(url);
-          videoUrlRef.current = '';
+          fail('Video must be at least 3 seconds long.');
           return;
         }
 
@@ -117,74 +189,151 @@ export default function Studio() {
           });
         }
 
-        onComplete(video.duration);
+        const range = resolveTrimRange(video.duration, carriedTrimRef.current);
+        setVideoData({ file, url, duration: video.duration, ...range });
         setIsVideoLoading(false);
         setConfigureError(null);
+        detach();
       };
 
       video.onerror = () => {
-        setConfigureError('Failed to load video. Please ensure the file is not corrupted and try again.');
-        setIsVideoLoading(false);
-        URL.revokeObjectURL(url);
-        videoUrlRef.current = '';
+        fail('Failed to load video. Please ensure the file is not corrupted and try again.');
       };
+
+      video.src = url;
     },
-    [updateSettings]
+    [releaseVideoUrl, resolveTrimRange, updateSettings]
   );
 
+  /**
+   * Enter the configure step for an object URL Studio owns. The previous URL is
+   * released first, a fresh sequence token guards against stale metadata, and
+   * the carried trim range survives metadata loading.
+   */
   const beginConfigure = useCallback(
-    (file: File | undefined, url: string, fileName: string) => {
-      if (videoUrlRef.current) {
-        URL.revokeObjectURL(videoUrlRef.current);
-      }
+    (
+      file: File | undefined,
+      url: string,
+      fileName: string,
+      carriedTrim: { startTime: number; endTime: number } | null,
+      knownDuration = 0,
+    ) => {
+      releaseVideoUrl();
 
+      const seq = ++loadSeqRef.current;
       videoUrlRef.current = url;
+      carriedTrimRef.current = carriedTrim;
       setPendingFileName(fileName);
       setConfigureError(null);
       setIsVideoLoading(true);
       setUploadPhase('configure');
       setCurrentStep('upload');
-
-      loadVideoMetadata(file, url, (duration) => {
+      // Seed immediately with the handoff values so the UI never shows a
+      // zero-duration/zero-range gap while metadata loads.
+      if (carriedTrim) {
         setVideoData({
           file,
           url,
-          duration,
-          startTime: 0,
-          endTime: getDefaultEndTime(duration),
+          duration: knownDuration > 0 ? knownDuration : carriedTrim.endTime,
+          startTime: carriedTrim.startTime,
+          endTime: carriedTrim.endTime,
         });
-      });
+      }
+
+      loadVideoMetadata(file, url, seq);
     },
-    [getDefaultEndTime, loadVideoMetadata]
+    [loadVideoMetadata, releaseVideoUrl]
   );
 
-  useEffect(() => {
-    const importedData = sessionStorage.getItem('importedVideoData');
-    if (!importedData) return;
+  /**
+   * Single import entry used by every caller (player "import to Studio",
+   * library deep links, queued handoff). Studio always loads the Blob itself
+   * from IndexedDB and creates its OWN object URL — no live blob: URL is ever
+   * shared across screens, so each screen only ever revokes URLs it created.
+   */
+  const handleImportRequest = useCallback(
+    async (request: StudioImportRequest) => {
+      const seq = ++loadSeqRef.current;
+      carriedTrimRef.current = {
+        startTime: request.startTime,
+        endTime: request.endTime,
+      };
+      setPendingFileName(request.name);
+      setConfigureError(null);
+      setIsVideoLoading(true);
+      setUploadPhase('configure');
+      setCurrentStep('upload');
 
-    try {
-      const parsed = JSON.parse(importedData);
-      if (parsed.url) {
-        beginConfigure(undefined, parsed.url, 'Imported video');
+      try {
+        if (!request.videoId) {
+          throw new Error('unsupported-source');
+        }
+        const stored = await getVideo(request.videoId);
+        if (seq !== loadSeqRef.current) return; // a newer import superseded this one
+        if (!stored) {
+          throw new Error('not-found');
+        }
+
+        // Studio-owned URL, created from the library Blob.
+        const url = URL.createObjectURL(stored.blob);
+        if (seq !== loadSeqRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        // beginConfigure increments the token again; pass the carried range
+        // explicitly so ownership/state changes stay in one place.
+        beginConfigure(
+          undefined,
+          url,
+          request.name,
+          carriedTrimRef.current,
+          request.duration,
+        );
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        console.error('Failed to import video into Studio:', err);
+        releaseVideoUrl();
+        setIsVideoLoading(false);
+        setUploadPhase('configure');
+        setConfigureError(
+          err instanceof Error && err.message === 'not-found'
+            ? 'This video is no longer available in your library.'
+            : 'This video could not be loaded. It may be corrupted or use an unsupported codec.',
+        );
       }
-    } catch (error) {
-      console.error('Error parsing imported video data:', error);
-    } finally {
-      sessionStorage.removeItem('importedVideoData');
-    }
-  }, [beginConfigure]);
+    },
+    [beginConfigure, releaseVideoUrl]
+  );
 
+  // Pick up a queued handoff (navigation / full reload) and listen for imports
+  // dispatched while Studio is already mounted (same-document navigation).
+  useEffect(() => {
+    const queued = consumeQueuedStudioImport();
+    if (queued) {
+      void handleImportRequest(queued);
+    }
+
+    const onEvent = (event: Event) => {
+      const request = (event as CustomEvent<StudioImportRequest>).detail;
+      if (request) void handleImportRequest(request);
+    };
+    window.addEventListener(STUDIO_IMPORT_EVENT, onEvent);
+    return () => window.removeEventListener(STUDIO_IMPORT_EVENT, onEvent);
+  }, [handleImportRequest]);
+
+  // Release Studio's URL when leaving the screen.
   useEffect(() => {
     return () => {
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
+        videoUrlRef.current = '';
       }
     };
   }, []);
 
   const handleVideoSelect = (file: File) => {
     const url = URL.createObjectURL(file);
-    beginConfigure(file, url, file.name);
+    beginConfigure(file, url, file.name, null);
   };
 
   const handleConfigureContinue = () => {
@@ -194,10 +343,11 @@ export default function Studio() {
   };
 
   const handleConfigureCancel = () => {
-    if (videoUrlRef.current) {
-      URL.revokeObjectURL(videoUrlRef.current);
-      videoUrlRef.current = '';
-    }
+    // Invalidate any in-flight metadata load before releasing the URL so a
+    // late loadedmetadata event cannot repopulate state for a cancelled video.
+    loadSeqRef.current += 1;
+    carriedTrimRef.current = null;
+    releaseVideoUrl();
     setVideoData({ url: '', duration: 0, startTime: 0, endTime: 0 });
     setUploadPhase('select');
     setIsVideoLoading(false);
@@ -222,10 +372,9 @@ export default function Studio() {
   };
 
   const handleReset = () => {
-    if (videoUrlRef.current) {
-      URL.revokeObjectURL(videoUrlRef.current);
-      videoUrlRef.current = '';
-    }
+    loadSeqRef.current += 1;
+    carriedTrimRef.current = null;
+    releaseVideoUrl();
     setCurrentStep('upload');
     setUploadPhase('select');
     setVideoData({ url: '', duration: 0, startTime: 0, endTime: 0 });

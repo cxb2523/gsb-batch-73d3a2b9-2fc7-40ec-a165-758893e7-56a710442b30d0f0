@@ -38,6 +38,10 @@ export default function VideoConfigure({
         <div className="flex items-start gap-3">
           {isLoading ? (
             <Loader2 className="w-5 h-5 text-[var(--accent-main)] animate-spin flex-shrink-0 mt-0.5" />
+          ) : error ? (
+            <div className="w-5 h-5 rounded-full bg-red-500/20 flex items-center justify-center flex-shrink-0 mt-0.5">
+              <span className="text-red-500 text-xs font-bold leading-none">!</span>
+            </div>
           ) : (
             <div className="w-5 h-5 rounded-full bg-green-500/20 flex items-center justify-center flex-shrink-0 mt-0.5">
               <Check className="w-3 h-3 text-green-600 dark:text-green-400" />
@@ -48,7 +52,9 @@ export default function VideoConfigure({
             <p className="text-xs text-secondary mt-0.5">
               {isLoading
                 ? 'Loading video — choose your trim method and settings below while you wait.'
-                : 'Video ready. Review your choices, then continue to trim.'}
+                : error
+                  ? 'This video could not be loaded.'
+                  : 'Video ready. Review your choices, then continue to trim.'}
             </p>
           </div>
         </div>

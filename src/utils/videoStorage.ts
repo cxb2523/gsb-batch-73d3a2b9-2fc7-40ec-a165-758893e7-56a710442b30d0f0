@@ -100,3 +100,53 @@ export async function deleteVideo(id: string): Promise<void> {
     req.onerror = () => reject(req.error);
   });
 }
+
+/**
+ * Probe the real, decodable duration of a video Blob/File.
+ *
+ * The temporary object URL created here is owned by this function and is
+ * always revoked — including on every error path — so callers never have to
+ * manage its lifecycle. Rejects when the blob cannot be decoded at all.
+ */
+export function probeVideoDuration(blob: Blob): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+
+    let settled = false;
+    const cleanup = () => {
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(url);
+    };
+
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      cleanup();
+      reject(new Error('Video cannot be decoded.'));
+    };
+
+    // Some undecodable media never fires `error` on the element; treat a stall
+    // past metadata loading as a failure instead of hanging forever.
+    const timeout = window.setTimeout(fail, 15000);
+
+    video.onloadedmetadata = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      const duration = Number.isFinite(video.duration) ? video.duration : 0;
+      cleanup();
+      if (duration > 0) {
+        resolve(duration);
+      } else {
+        reject(new Error('Video reports no usable duration.'));
+      }
+    };
+
+    video.onerror = fail;
+    video.src = url;
+  });
+}

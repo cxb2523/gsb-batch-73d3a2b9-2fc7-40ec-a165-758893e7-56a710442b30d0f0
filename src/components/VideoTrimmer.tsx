@@ -43,16 +43,40 @@ function VideoTrimmer({ videoData, trimMethod = 'manual', onTrimComplete }: Vide
     };
   }, [settings.duration, videoData.duration]);
 
-  const getInitialEndTime = () => {
-    if (trimMethod === 'quick') {
-      return getQuickClipRange().end;
+  // Initial selection comes straight from the import handoff (videoData), so
+  // the in/out points chosen before entering the Studio are preserved. Only
+  // when the handoff has no usable range do we fall back to defaults.
+  const getInitialRange = useCallback(() => {
+    const duration = videoData.duration;
+    if (
+      Number.isFinite(videoData.startTime) &&
+      Number.isFinite(videoData.endTime) &&
+      videoData.endTime > videoData.startTime &&
+      videoData.endTime <= duration + 0.05
+    ) {
+      if (trimMethod === 'quick') {
+        return { start: 0, end: getQuickClipRange().end };
+      }
+      return { start: videoData.startTime, end: videoData.endTime };
     }
-    return Math.min(videoData.endTime, videoData.startTime + (settings.duration === 'long' ? 30 : 6));
-  };
+    if (trimMethod === 'quick') {
+      return getQuickClipRange();
+    }
+    return { start: 0, end: Math.min(settings.duration === 'long' ? 30 : 6, duration) };
+  }, [
+    trimMethod,
+    videoData.startTime,
+    videoData.endTime,
+    videoData.duration,
+    settings.duration,
+    getQuickClipRange,
+  ]);
 
-  const [startTime, setStartTime] = useState(trimMethod === 'quick' ? 0 : videoData.startTime);
-  const [endTime, setEndTime] = useState(getInitialEndTime);
-  const [currentTime, setCurrentTime] = useState(videoData.startTime);
+  const initialRange = useMemo(() => getInitialRange(), [getInitialRange]);
+
+  const [startTime, setStartTime] = useState(initialRange.start);
+  const [endTime, setEndTime] = useState(initialRange.end);
+  const [currentTime, setCurrentTime] = useState(initialRange.start);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isDraggingStart, setIsDraggingStart] = useState(false);
   const [isDraggingEnd, setIsDraggingEnd] = useState(false);

@@ -181,14 +181,26 @@ export class ConnectionManager {
     }
 
     /**
-     * Removes an EffectsChain from the list of possible connections by its name
+     * Removes an EffectsChain from the list of possible connections by its name.
+     * The chain's output connections are removed and its audio nodes destroyed so
+     * no stale connections to a deleted chain remain in the audio graph.
      *
      * @param {string} name The name of the EffectsChain in the list of possible connections
      * @memberof ConnectionManager
      */
     public removeChain(name: string) {
         if (name.startsWith("Chain ") && name in this._possibleConnections) {
-            let index = this._chains.indexOf(this._possibleConnections[name] as EffectsChain);
+            let chain = this._possibleConnections[name] as EffectsChain;
+            let index = this._chains.indexOf(chain);
+
+            // Tear down every output connection this chain still owns...
+            if (chain.id in this._currentConnections) {
+                chain.disconnectAll();
+                delete this._currentConnections[chain.id];
+            }
+            // ...and free its audio nodes before dropping all references to it.
+            chain.destroy();
+
             this._chains.splice(index, 1);
             delete this._possibleConnections[name];
             this._possibleConnectionStrings.splice(this._possibleConnectionStrings.indexOf(name), 1);
@@ -203,7 +215,7 @@ export class ConnectionManager {
             return this._bus;
         }
         else {
-            let chain = this._chains.find((value) => { value.chainName === name });
+            let chain = this._chains.find((value) => value.chainName === name);
             if (chain !== undefined) {
                 return chain;
             }
@@ -250,16 +262,34 @@ export class ConnectionManager {
 
         this._chains = [];
 
-        newChains.forEach(chain => {
-            if (chain.chainName === "Bus") {
-                this._bus = new EffectsChain(this._context, chain);
+        // Pass 1: construct and register every chain WITHOUT wiring its output
+        // connections yet. A chain may target the Bus, and the Bus can appear
+        // anywhere in the saved array, so every possible destination must exist
+        // before any connection is created.
+        const pendingConnections: { chain: EffectsChain, connections: string[] }[] = [];
+
+        newChains.forEach(chainSettings => {
+            if (chainSettings.chainName === "Bus") {
+                this._bus = new EffectsChain(this._context, chainSettings);
                 this._possibleConnectionStrings.push("Bus");
-                this._possibleConnections[chain.chainName] = this._bus;
-                this.createConnections(this._bus, chain.connections);
+                this._possibleConnections["Bus"] = this._bus;
+                pendingConnections.push({ chain: this._bus, connections: chainSettings.connections });
             }
             else {
-                this.addChain(chain);
+                // Build the chain node and register it, but defer createConnections
+                // (which addChain would otherwise run immediately).
+                const chain = new EffectsChain(this._context, chainSettings);
+                this._possibleConnectionStrings.push(chain.chainName);
+                this._possibleConnections[chain.chainName] = chain;
+                this._chains.push(chain);
+                pendingConnections.push({ chain, connections: chainSettings.connections });
             }
+        });
+
+        // Pass 2: now that every chain (including the Bus) is a known destination,
+        // establish each chain's saved output connections.
+        pendingConnections.forEach(pending => {
+            this.createConnections(pending.chain, pending.connections);
         });
 
         this.effectsDeserialised.emit();

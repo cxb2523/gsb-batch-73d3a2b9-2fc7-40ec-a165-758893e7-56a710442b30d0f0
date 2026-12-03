@@ -9,5 +9,7 @@
       "rootDir" : "src",
       "outDir": "build",
       "removeComments": true,
-    }
-  }
+      "lib": ["es2017", "dom"]
+    },
+    "include": ["src/**/*"]
+}

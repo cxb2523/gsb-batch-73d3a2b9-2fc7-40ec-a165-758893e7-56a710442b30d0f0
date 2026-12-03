@@ -39,7 +39,9 @@ export class EffectsChainPanel extends React.Component<EffectsChainPanelProps, E
     }
 
     get currentChain() {
-        if (this.state.currentChainNumber === 0) {
+        // Clamp to the Bus if the selected chain no longer exists (e.g. after it
+        // was deleted) so the panel never renders a stale, removed chain.
+        if (this.state.currentChainNumber === 0 || this.state.currentChainNumber > this.props.connectionManager.chains.length) {
             return this.props.connectionManager.bus;
         }
         return this.props.connectionManager.chains[this.state.currentChainNumber - 1];
@@ -94,6 +96,7 @@ export class EffectsChainPanel extends React.Component<EffectsChainPanelProps, E
 
     private _deleteCurrentChain() {
         this.props.connectionManager.removeChain(this.currentChain.chainName);
+        // Always return to the Bus view: the chain currently shown no longer exists.
         this.setState({ currentChainNumber: 0 });
     }
 
@@ -107,12 +110,26 @@ export class EffectsChainPanel extends React.Component<EffectsChainPanelProps, E
 
     private _connectionChanged(index: number, value: string) {
         let curChain = this.currentChain;
-        if (curChain !== this.props.connectionManager.bus && this.props.connectionManager.getConnections(curChain)[0] != value) {
-            console.log(this.props.connectionManager.getConnections(curChain)[0]);
-            this.props.connectionManager.removeAllConnections(curChain);
-            this.props.connectionManager.addConnection(curChain, value);
-            this.setState({ currentChainNumber: this.state.currentChainNumber });
+
+        // The Bus always outputs to the Context and cannot be rerouted.
+        if (curChain === this.props.connectionManager.bus) {
+            return;
         }
+
+        let currentConnections = this.props.connectionManager.getConnections(curChain);
+
+        // No-op when the chosen target matches the connection already in use, so
+        // the audio graph is left completely untouched.
+        if (currentConnections.length === 1 && currentConnections[0] === value) {
+            return;
+        }
+
+        // Remove every existing output connection first, then build the new one,
+        // guaranteeing no stale or duplicate connections survive the switch.
+        this.props.connectionManager.removeAllConnections(curChain);
+        this.props.connectionManager.addConnection(curChain, value);
+
+        this.setState({ currentChainNumber: this.state.currentChainNumber });
     }
 
     componentDidMount() {
@@ -123,16 +140,27 @@ export class EffectsChainPanel extends React.Component<EffectsChainPanelProps, E
         this.props.connectionManager.effectsDeserialised.removeListener(this._deserialiseFunction);
     }
 
+    componentDidUpdate() {
+        // The chain list can shrink beneath the selected index (chain deletion or
+        // deserialisation); fall back to the Bus instead of showing a dead selection.
+        if (this.state.currentChainNumber > this.props.connectionManager.chains.length) {
+            this.setState({ currentChainNumber: 0 });
+        }
+    }
+
     render() {
         let options = this.chainsAndBus.map(value => { return value.chainName });
         options.push("New Chain...");
 
         let curChain = this.currentChain;
+        // Index of the displayed chain inside the select options (which include
+        // "New Chain..." after the real chains); clamped to the Bus when stale.
+        let selectedChainIndex = Math.min(this.state.currentChainNumber, this.props.connectionManager.chains.length);
         return <div className={"effectsChainPanel" + (this.state.hidden ? " hidden" : "")}>
             <FAButton title={this.state.hidden ? "Show Effects" : "Hide Effects"} className="effectsChainHideShowButton" iconName={this.state.hidden ? "fa fa-caret-left" : "fa fa-caret-right"} onClick={() => { this._hidePanel() }} />
             <div className={"effectsChainContent"} >
                 <div className={"effectsChainPanelTitle"}>
-                    <BoxSelect title="New Chain" mainButtonClassName={"effectsChainTitleButton"} selectButtonClassName={"effectsChainSelectButton"} selected={this.state.currentChainNumber} options={options} selectedCallback={this._selectedChainChanged} />
+                    <BoxSelect title="New Chain" mainButtonClassName={"effectsChainTitleButton"} selectButtonClassName={"effectsChainSelectButton"} selected={selectedChainIndex} options={options} selectedCallback={this._selectedChainChanged} />
                     <FAButton title="Delete Chain" className="effectsChainButton buttonColorAnim size title" iconName="fa fa-close" onClick={this._deleteCurrentChain} disabled={curChain.chainName === "Bus"} />
                 </div>
                 <EffectsChainInfo

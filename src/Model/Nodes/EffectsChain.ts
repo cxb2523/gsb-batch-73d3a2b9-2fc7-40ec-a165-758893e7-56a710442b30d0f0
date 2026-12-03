@@ -85,7 +85,7 @@ export class EffectsChain implements ICustomInputAudioNode, ICustomOutputAudioNo
     }
 
     set postGain(value: number) {
-        this._preGain.gain.value = value;
+        this._postGain.gain.value = value;
     }
 
     public destroy() {
@@ -119,7 +119,7 @@ export class EffectsChain implements ICustomInputAudioNode, ICustomOutputAudioNo
     }
 
     /**
-     * Adds a new tuna effect to the chain - one of "Chorus", "Delay", "Phaser", "Overdrive", "Compressor", "Convolver", "Filter", 
+     * Adds a new tuna effect to the chain - one of "Chorus", "Delay", "Phaser", "Overdrive", "Compressor", "Convolver", "Filter",
      * "Cabinet", "Tremolo", "WahWah", "Bitcrusher", "MoogFilter", "PingPongDelay", "Panner", "Gain"
      *
      * @param {number} position The index to add the effect to in the chain, between 0 and the number of nodes in the chain (inclusive)
@@ -132,9 +132,9 @@ export class EffectsChain implements ICustomInputAudioNode, ICustomOutputAudioNo
         }
         let effectObject = this.IEffectToEffectObject(effect);
 
-        this._connectEffect(index, effectObject);
+        this._insertNodeAt(index, effectObject);
 
-        // Update settings
+        // Keep settings in the same order as the audio nodes
         this._settings.effects.splice(index, 0, effect);
     }
 
@@ -145,36 +145,47 @@ export class EffectsChain implements ICustomInputAudioNode, ICustomOutputAudioNo
      * @memberof EffectsChain
      */
     public removeEffect(index: number) {
-        if (index >= 0 && index < this._chainNodes.length) {
-            this._disconnectEffect(index);
-
-            this._settings.effects.splice(index, 1);
-        }
-        else {
+        if (index < 0 || index >= this._chainNodes.length) {
             throw new RangeError("Index out of range");
         }
+
+        this._removeNodeAt(index);
+
+        this._settings.effects.splice(index, 1);
     }
 
     /**
-     * Moves an effect at a given index to a new index
+     * Moves an effect at a given index to a new index.
+     *
+     * The effect node and its entry in settings.effects are moved together, so the
+     * audio graph order and the settings order always match. Both indices must be
+     * valid indices of an existing effect (0 <= index < effectCount).
      *
      * @param {number} index The index to move from
-     * @param {number} newIndex The index to move to
+     * @param {number} newIndex The index the effect should occupy after the move
      * @memberof EffectsChain
      */
     public moveEffect(index: number, newIndex: number) {
-        index = Math.max(Math.min(this.effectCount, index), 0);
-        newIndex = Math.max(Math.min(this.effectCount, newIndex), 0);
-
-        if (index != newIndex) {
-            let effect = this._disconnectEffect(index);
-
-            this._connectEffect(newIndex, effect);
-
-            let temp = this._settings.effects[index];
-            this._settings.effects.splice(index, 1);
-            this._settings.effects.splice(newIndex, 0, temp);
+        if (index < 0 || index >= this.effectCount) {
+            throw new RangeError("Index out of range: " + index.toString());
         }
+        if (newIndex < 0 || newIndex >= this.effectCount) {
+            throw new RangeError("Index out of range: " + newIndex.toString());
+        }
+
+        if (index === newIndex) {
+            return;
+        }
+
+        // Detach the node from its old position without destroying it...
+        let effectNode = this._removeNodeAt(index);
+        // ...then splice it back in at its new position (the array shrank by one,
+        // so the insertion index is interpreted against the shortened array).
+        this._insertNodeAt(newIndex, effectNode);
+
+        // Apply the identical reordering to the settings array so both stay in sync.
+        let effectSetting = this._settings.effects.splice(index, 1)[0];
+        this._settings.effects.splice(newIndex, 0, effectSetting);
     }
 
     /**
@@ -275,68 +286,98 @@ export class EffectsChain implements ICustomInputAudioNode, ICustomOutputAudioNo
     }
 
     /**
-     * Completes the process of connecting a new effect to the chain
-     * *without* updating settings
+     * Resolves the actual AudioNode that audio enters through. Tuna effect objects
+     * expose an `input` AudioNode (the connectify shim redirects native connect()
+     * calls to it), whereas raw AudioNodes are their own input.
      *
      * @private
-     * @param {number} index
-     * @param {AudioNode} effect
+     * @param {AudioNode} node
+     * @returns {AudioNode}
      * @memberof EffectsChain
      */
-    private _connectEffect(index: number, effect: AudioNode) {
-        if (index < 0 || index > this._chainNodes.length) {
-            throw new Error("Invalid index to disconnect effect.");
-        }
-
-        if (index > 0) {
-            this._chainNodes[index - 1].disconnect();
-            this._chainNodes[index - 1].connect(effect);
-        }
-        else {
-            this._preGain.disconnect();
-            this._preGain.connect(effect);
-        }
-        if (index === this._chainNodes.length) {
-            effect.connect(this._postGain);
-            this._chainNodes.push(effect);
-        }
-        else {
-            effect.connect(this._chainNodes[index]);
-            this._chainNodes.splice(index, 0, effect);
-        }
+    private _inputNodeOf(node: AudioNode): AudioNode {
+        return ((node as any).input instanceof AudioNode ? (node as any).input : node);
     }
 
     /**
-     * Completes the process of disconnecting an effect from the chain
-     * updates chainNodes but not settings
+     * Removes only the connection from `from` to `to`, leaving every other
+     * connection of both nodes untouched.
      *
      * @private
-     * @param {number} index
-     * @returns The effect that was disconnected
+     * @param {AudioNode} from
+     * @param {AudioNode} to
      * @memberof EffectsChain
      */
-    private _disconnectEffect(index: number): AudioNode {
-        if (index < 0 || index >= this._chainNodes.length || this._chainNodes.length === 0) {
-            throw new Error("Invalid index to disconnect effect.");
+    private _disconnectEdge(from: AudioNode, to: AudioNode) {
+        from.disconnect(this._inputNodeOf(to));
+    }
+
+    /**
+     * Inserts an effect node into the chain at the given index and rewires the
+     * surrounding edges so the single chain
+     * (input gain -> effects in list order -> output gain) is preserved.
+     *
+     * Only the single edge that the new node interrupts is torn down; every other
+     * node keeps its existing connections. Does not update settings.
+     *
+     * @private
+     * @param {number} index Position the node should occupy, 0.._chainNodes.length (inclusive)
+     * @param {AudioNode} node
+     * @memberof EffectsChain
+     */
+    private _insertNodeAt(index: number, node: AudioNode) {
+        if (index < 0 || index > this._chainNodes.length) {
+            throw new RangeError("Invalid index to connect effect: " + index.toString());
         }
 
-        this._chainNodes[index].disconnect();
-
-        let node = null;
-
-        if (index > 0) {
-            node = this._chainNodes[index - 1];
-        }
-        else {
-            node = this._preGain;
-        }
-        node.disconnect();
-        if (index === this._chainNodes.length - 1) {
+        if (index === this._chainNodes.length) {
+            // Appending: previous tail (or the input gain when the chain was empty)
+            // currently feeds the output gain; reroute it through the new node.
+            let previous = index > 0 ? this._chainNodes[index - 1] : this._preGain;
+            this._disconnectEdge(previous, this._postGain);
+            previous.connect(node as any);
             node.connect(this._postGain);
         }
         else {
-            node.connect(this._chainNodes[index + 1]);
+            // Inserting before an existing node: the upstream node currently feeds
+            // the node at `index`; reroute that single edge through the new node.
+            let upstream = index > 0 ? this._chainNodes[index - 1] : this._preGain;
+            this._disconnectEdge(upstream, this._chainNodes[index]);
+            upstream.connect(node as any);
+            node.connect(this._chainNodes[index] as any);
         }
+
+        this._chainNodes.splice(index, 0, node);
+    }
+
+    /**
+     * Removes the effect node at the given index and joins its neighbours back
+     * together so the single chain
+     * (input gain -> effects in list order -> output gain) is preserved.
+     *
+     * Only the two edges attached to the removed node are touched. No other node
+     * is disconnected, so adjacent effects keep all of their connections.
+     * Does not update settings.
+     *
+     * @private
+     * @param {number} index
+     * @returns {AudioNode} The node that was removed
+     * @memberof EffectsChain
+     */
+    private _removeNodeAt(index: number): AudioNode {
+        if (index < 0 || index >= this._chainNodes.length || this._chainNodes.length === 0) {
+            throw new RangeError("Invalid index to disconnect effect: " + index.toString());
+        }
+
+        let node = this._chainNodes[index];
+        let upstream = index > 0 ? this._chainNodes[index - 1] : this._preGain;
+        let downstream = index === this._chainNodes.length - 1 ? this._postGain : this._chainNodes[index + 1];
+
+        // Detach the removed node's own outgoing edge...
+        this._disconnectEdge(node, downstream);
+        // ...then re-point its upstream neighbour straight at the downstream node.
+        this._disconnectEdge(upstream, node);
+        upstream.connect(downstream as any);
 
         return this._chainNodes.splice(index, 1)[0];
     }

@@ -21,7 +21,7 @@ import { PencilTool } from './tools/PencilTool.ts';
 import { BrushTool } from './tools/BrushTool.ts';
 import { EraserTool } from './tools/EraserTool.ts';
 import { BucketTool } from './tools/BucketTool.ts';
-import { SelectionTool, type SelectionRect } from './tools/SelectionTool.ts';
+import { SelectionTool, type SelectionRect, type FloatingFlushResult } from './tools/SelectionTool.ts';
 import { ShapeTool } from './tools/ShapeTool.ts';
 import { TextTool } from './tools/TextTool.ts';
 import { EyedropperTool } from './tools/EyedropperTool.ts';
@@ -177,6 +177,54 @@ export class CanvasEngine {
     return null;
   }
 
+  private getSelectionTool(): SelectionTool | null {
+    const selectTool = this.tools.get('select');
+    return selectTool instanceof SelectionTool ? selectTool : null;
+  }
+
+  /**
+   * Resolve any pending floating selection against the CURRENT active layer
+   * before an operation that would otherwise strand the floating pixels on
+   * the overlay (switching tools, switching layers, deleting a layer, etc.).
+   *
+   * Writable layer: pixels are committed and exactly one history entry is
+   * pushed. Locked/hidden/missing layer: nothing is written, the floating
+   * content is discarded, the overlay is cleared and a selection change is
+   * notified. Returns 'none' when there was no floating content.
+   */
+  public flushFloatingSelection(): FloatingFlushResult {
+    const selectTool = this.getSelectionTool();
+    if (!selectTool || !selectTool.hasFloatingContent()) {
+      return 'none';
+    }
+    return selectTool.commitFloating(this);
+  }
+
+  /**
+   * Flush floating selection WITHOUT pushing a history entry, for structural
+   * operations (add/duplicate/move/merge/flatten/resize) that record their
+   * own single snapshot afterwards.
+   */
+  private flushFloatingSelectionSilently(): FloatingFlushResult {
+    const selectTool = this.getSelectionTool();
+    if (!selectTool || !selectTool.hasFloatingContent()) {
+      return 'none';
+    }
+    return selectTool.applyFloatingToLayer(this);
+  }
+
+  /**
+   * Clear selection marquee and overlay-only floating pixels without writing
+   * to any layer or touching history. Used when layer pixels are replaced
+   * wholesale (document reset or history navigation).
+   */
+  private resetSelectionTransientState(): void {
+    const selectTool = this.getSelectionTool();
+    if (selectTool) {
+      selectTool.resetTransientState(this);
+    }
+  }
+
   private notifyLayerChange(): void {
     for (const cb of this.layerChangeListeners) {
       cb();
@@ -256,6 +304,7 @@ export class CanvasEngine {
 
     this.activeLayerIndex = 1;
     this.history.clear();
+    this.resetSelectionTransientState();
     this.commitHistory();
     this.render();
     this.notifyLayerChange();
@@ -276,6 +325,7 @@ export class CanvasEngine {
 
     this.updateCanvasSizes();
     this.history.clear();
+    this.resetSelectionTransientState();
     this.commitHistory();
     this.render();
     this.fitToViewport();
@@ -290,10 +340,38 @@ export class CanvasEngine {
   }
 
   public setActiveLayerIndex(index: number): void {
-    if (index >= 0 && index < this.layers.length) {
+    if (index >= 0 && index < this.layers.length && index !== this.activeLayerIndex) {
+      // Commit (or safely discard) floating pixels on the current layer before
+      // the active layer changes, so the overlay never references pixels that
+      // no longer have a backing write target.
+      this.flushFloatingSelection();
       this.activeLayerIndex = index;
       this.notifyLayerChange();
     }
+  }
+
+  /**
+   * Toggle the locked flag of a layer. Locking the active layer while a
+   * floating selection is in flight makes the write target illegal, so the
+   * floating content is discarded (never written) and the selection change is
+   * announced. Unlocking is a non-destructive no-op for floating content.
+   */
+  public setLayerLocked(index: number, locked: boolean): void {
+    const layer = this.layers[index];
+    if (!layer || layer.locked === locked) return;
+
+    layer.locked = locked;
+    layer.markDirty();
+
+    if (locked && index === this.activeLayerIndex) {
+      const selectTool = this.getSelectionTool();
+      if (selectTool && selectTool.hasFloatingContent()) {
+        selectTool.discardFloating(this);
+      }
+    }
+
+    this.render();
+    this.commitHistory();
   }
 
   public setTool(toolOrId: BaseTool | string): void {
@@ -321,6 +399,12 @@ export class CanvasEngine {
       notifyKey = resolvedTool.id;
     }
 
+    // Resolve any floating selection before the tool changes so overlay-only
+    // pixels can never outlive the tool that owns them. The selection tool's
+    // deactivate() performs the same flush, but calling it here also covers
+    // re-activating the same tool instance (which skips the deactivate call).
+    this.flushFloatingSelection();
+
     if (this.activeTool && this.activeTool !== resolvedTool) {
       this.activeTool.deactivate(this);
     }
@@ -332,6 +416,7 @@ export class CanvasEngine {
   }
 
   public addLayer(name?: string): Layer {
+    this.flushFloatingSelectionSilently();
     const layerName = name || `Layer ${this.layers.length + 1}`;
     const newLayer = new Layer(this.width, this.height, layerName);
     this.layers.splice(this.activeLayerIndex + 1, 0, newLayer);
@@ -349,6 +434,14 @@ export class CanvasEngine {
     if (index < 0 || index >= this.layers.length) {
       return;
     }
+
+    // A floating selection can never be written to a layer that is being
+    // removed: discard it safely and announce the selection change.
+    const selectTool = this.getSelectionTool();
+    if (selectTool && selectTool.hasFloatingContent()) {
+      selectTool.discardFloating(this);
+    }
+
     this.layers.splice(index, 1);
     this.activeLayerIndex = Math.max(0, Math.min(this.activeLayerIndex, this.layers.length - 1));
 
@@ -359,6 +452,8 @@ export class CanvasEngine {
   public duplicateLayer(index = this.activeLayerIndex): void {
     const target = this.layers[index];
     if (!target) return;
+
+    this.flushFloatingSelectionSilently();
 
     const copy = target.clone();
     this.layers.splice(index + 1, 0, copy);
@@ -372,6 +467,9 @@ export class CanvasEngine {
     if (fromIndex < 0 || fromIndex >= this.layers.length || toIndex < 0 || toIndex >= this.layers.length) {
       return;
     }
+
+    this.flushFloatingSelectionSilently();
+
     const [removed] = this.layers.splice(fromIndex, 1);
     this.layers.splice(toIndex, 0, removed);
     this.activeLayerIndex = toIndex;
@@ -382,6 +480,9 @@ export class CanvasEngine {
 
   public mergeDown(index = this.activeLayerIndex): void {
     if (index <= 0 || index >= this.layers.length) return;
+
+    this.flushFloatingSelectionSilently();
+
     const upper = this.layers[index];
     const lower = this.layers[index - 1];
 
@@ -400,6 +501,8 @@ export class CanvasEngine {
   }
 
   public flatten(): void {
+    this.flushFloatingSelectionSilently();
+
     const comp = this.getCompositeCanvas();
     const flatLayer = new Layer(this.width, this.height, 'Background');
     flatLayer.ctx.drawImage(comp, 0, 0);
@@ -416,6 +519,9 @@ export class CanvasEngine {
     if (newWidth <= 0 || newHeight <= 0 || !Number.isFinite(newWidth) || !Number.isFinite(newHeight)) {
       throw new Error(`Invalid dimensions for resizeDocument: ${newWidth}x${newHeight}`);
     }
+
+    this.flushFloatingSelectionSilently();
+
     this.width = Math.round(newWidth);
     this.height = Math.round(newHeight);
 
@@ -514,6 +620,10 @@ export class CanvasEngine {
   }
 
   public undo(): void {
+    // Never let an in-flight floating selection commit itself during history
+    // navigation: the restored snapshot is authoritative, so transient overlay
+    // state is dropped without a history push (which would truncate redo).
+    this.prepareHistoryNavigation();
     const state = this.history.undo();
     if (state) {
       this.restoreHistoryState(state);
@@ -521,14 +631,25 @@ export class CanvasEngine {
   }
 
   public redo(): void {
+    this.prepareHistoryNavigation();
     const state = this.history.redo();
     if (state) {
       this.restoreHistoryState(state);
     }
   }
 
-  private restoreHistoryState(state: HistoryState): void {
+  private prepareHistoryNavigation(): void {
+    // Drop overlay-only selection state without writing pixels or pushing
+    // history (a commit here would truncate the redo branch). Then give the
+    // active tool a chance to clean up its own transient overlay state.
+    this.resetSelectionTransientState();
     this.activeTool?.deactivate(this);
+  }
+
+  private restoreHistoryState(state: HistoryState): void {
+    // Selection tool state is transient and never part of a snapshot; make
+    // sure no stale marquee/floating pixels survive the layer replacement.
+    this.resetSelectionTransientState();
 
     const targetWidth = state.layers[0]?.canvas.width ?? state.width;
     const targetHeight = state.layers[0]?.canvas.height ?? state.height;

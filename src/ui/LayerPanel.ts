@@ -274,9 +274,9 @@ export class LayerPanel {
       lockBtn.setAttribute('aria-pressed', String(layer.locked));
       lockBtn.onclick = (e) => {
         e.stopPropagation();
-        layer.locked = !layer.locked;
-        layer.markDirty();
-        this.engine.commitHistory();
+        // Engine owns the transition so a floating selection on a freshly
+        // locked active layer is safely discarded instead of written.
+        this.engine.setLayerLocked(i, !layer.locked);
         this.render();
       };
 

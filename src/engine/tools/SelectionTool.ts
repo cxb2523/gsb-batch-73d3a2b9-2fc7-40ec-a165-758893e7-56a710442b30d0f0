@@ -17,6 +17,7 @@
 import { BaseTool, type Point } from './BaseTool.ts';
 import type { CanvasEngine } from '../CanvasEngine.ts';
 import type { Layer } from '../Layer.ts';
+import { NotificationManager } from '../../ui/Notification.ts';
 
 export interface SelectionRect {
   x: number;
@@ -24,6 +25,8 @@ export interface SelectionRect {
   width: number;
   height: number;
 }
+
+export type FloatingFlushResult = 'committed' | 'discarded' | 'none';
 
 export class SelectionTool extends BaseTool {
   public selection: SelectionRect | null = null;
@@ -40,6 +43,119 @@ export class SelectionTool extends BaseTool {
 
   constructor() {
     super('select', 'Selection & Cut', 'crosshair');
+  }
+
+  /**
+   * True while lifted pixels exist only on the overlay and have not been
+   * committed back to (or explicitly discarded from) the active layer.
+   */
+  public hasFloatingContent(): boolean {
+    return this.floatingCanvas !== null;
+  }
+
+  /**
+   * Commit the floating pixels to the current writable active layer.
+   *
+   * Returns 'committed' when pixels were written (and exactly one history
+   * entry is produced), 'discarded' when the active layer is not writable
+   * (locked/hidden/missing) so the floating content is safely dropped, and
+   * 'none' when there was no floating content to flush.
+   */
+  public commitFloating(engine: CanvasEngine): FloatingFlushResult {
+    const result = this.applyFloatingToLayer(engine);
+    if (result === 'committed') {
+      engine.commitHistory();
+    }
+    return result;
+  }
+
+  /**
+   * Resolve floating pixels against the active layer WITHOUT pushing history.
+   * The caller is responsible for recording a history state afterwards (e.g.
+   * a structural layer operation that commits its own snapshot), so a floating
+   * move and the structural change still land in a single history entry.
+   */
+  public applyFloatingToLayer(engine: CanvasEngine): FloatingFlushResult {
+    if (!this.floatingCanvas) return 'none';
+
+    const layer = this.getWritableActiveLayer(engine);
+    if (!layer) {
+      return this.discardFloating(engine);
+    }
+
+    if (this.selection) {
+      layer.ctx.save();
+      layer.ctx.drawImage(this.floatingCanvas, this.selection.x, this.selection.y);
+      layer.ctx.restore();
+      layer.markDirty();
+    }
+
+    this.floatingCanvas = null;
+    this.floatingPos = null;
+
+    engine.render();
+    return 'committed';
+  }
+
+  /**
+   * Drop floating pixels without touching any layer. Used when the target
+   * layer is locked/hidden/missing or is about to be deleted. The selection
+   * marquee and overlay are cleared and a selection change is notified so the
+   * UI never shows overlay content that has no backing layer pixels.
+   */
+  public discardFloating(engine: CanvasEngine): FloatingFlushResult {
+    const hadFloating = this.floatingCanvas !== null;
+    const hadSelection = this.selection !== null;
+
+    this.floatingCanvas = null;
+    this.floatingPos = null;
+    this.selection = null;
+    this.isSelecting = false;
+    this.isMoving = false;
+    this.startPt = null;
+    this.moveStartPt = null;
+    this.stopMarchingAnts();
+
+    if (hadFloating) {
+      NotificationManager.info('Floating selection discarded: the active layer is not editable.');
+    }
+
+    engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
+    engine.renderOverlay();
+
+    if (hadFloating || hadSelection) {
+      engine.notifySelectionChange(null);
+    }
+    return hadFloating ? 'discarded' : 'none';
+  }
+
+  /**
+   * Forget all transient selection/floating state WITHOUT writing pixels or
+   * pushing history. Used while restoring an undo/redo snapshot (the restored
+   * layer pixels are already authoritative) and when the whole document is
+   * replaced. Guarantees the overlay cannot keep stale floating pixels that
+   * disagree with the restored layer stack.
+   */
+  public resetTransientState(engine: CanvasEngine): void {
+    const hadState =
+      this.floatingCanvas !== null ||
+      this.selection !== null ||
+      this.isSelecting ||
+      this.isMoving;
+
+    this.floatingCanvas = null;
+    this.floatingPos = null;
+    this.selection = null;
+    this.isSelecting = false;
+    this.isMoving = false;
+    this.startPt = null;
+    this.moveStartPt = null;
+    this.stopMarchingAnts();
+
+    engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
+    if (hadState) {
+      engine.notifySelectionChange(null);
+    }
   }
 
   onPointerDown(engine: CanvasEngine, pt: Point): void {
@@ -65,7 +181,6 @@ export class SelectionTool extends BaseTool {
     if (this.floatingCanvas) {
       this.commitFloating(engine);
     }
-
     // Start new selection marquee
     this.isSelecting = true;
     this.startPt = pt;
@@ -206,24 +321,6 @@ export class SelectionTool extends BaseTool {
     this.floatingPos = { x: this.selection.x, y: this.selection.y };
   }
 
-  public commitFloating(engine: CanvasEngine): void {
-    if (!this.floatingCanvas || !this.selection) return;
-
-    const layer = this.getWritableActiveLayer(engine);
-    if (!layer) return;
-
-    layer.ctx.save();
-    layer.ctx.drawImage(this.floatingCanvas, this.selection.x, this.selection.y);
-    layer.ctx.restore();
-    layer.markDirty();
-
-    this.floatingCanvas = null;
-    this.floatingPos = null;
-
-    engine.render();
-    engine.commitHistory();
-  }
-
   public cut(engine: CanvasEngine): void {
     const layer = this.getWritableActiveLayer(engine);
     if (!layer) return;
@@ -335,9 +432,16 @@ export class SelectionTool extends BaseTool {
   }
 
   public deselect(engine: CanvasEngine): void {
+    // Floating pixels are committed to the writable layer (with a single
+    // history entry) or explicitly discarded when the layer is not editable.
     if (this.floatingCanvas) {
       this.commitFloating(engine);
     }
+    this.resetMarquee(engine);
+  }
+
+  private resetMarquee(engine: CanvasEngine): void {
+    const hadSelection = this.selection !== null;
     this.selection = null;
     this.floatingCanvas = null;
     this.floatingPos = null;
@@ -346,8 +450,10 @@ export class SelectionTool extends BaseTool {
     this.startPt = null;
     this.moveStartPt = null;
     this.stopMarchingAnts();
-    engine.notifySelectionChange(null);
     engine.overlayCtx.clearRect(0, 0, engine.width, engine.height);
+    if (hadSelection) {
+      engine.notifySelectionChange(null);
+    }
   }
 
   public renderOverlay(_engine: CanvasEngine, ctx: CanvasRenderingContext2D): void {

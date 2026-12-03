@@ -1,0 +1,9 @@
+{
+  "extends": "@lusito/tsconfig/base",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "lib": ["es2015", "DOM"],
+    "outDir": "./dist"
+  },
+  "exclude": ["dist"]
+}

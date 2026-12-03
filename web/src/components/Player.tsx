@@ -15,6 +15,19 @@ function pickDefaultVideo(videos: Track[]): number | undefined {
 
 const avc = (v: Track) => v.codecs.startsWith('avc');
 
+/** Clamp a resume position into the valid timeline for the given duration. */
+function clampResumeSeconds(t: number, durationSec: number): number {
+  if (!Number.isFinite(t) || t < 0) return 0;
+  if (Number.isFinite(durationSec) && durationSec > 0) return Math.min(t, durationSec);
+  return t;
+}
+
+// Automatic expired-link refreshes allowed per "playback episode" (from a load
+// until the session reaches 'playing' again). One is exactly the required
+// handoff; a second expiry before playback is treated as a failed refresh and
+// surfaced as an error instead of looping reloads.
+const MAX_AUTO_REFRESHES = 1;
+
 interface PlayerProps {
   playUrl: PlayUrl;
   bvid: string;
@@ -27,8 +40,21 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<CanvasPlayer | null>(null);
-  const lastTimeRef = useRef(startAt);
+  // Single source of truth for the position a reload should resume from. It is
+  // updated both by playback time reports and by explicit seeks, so a scrub
+  // made just before a quality switch / link refresh is honoured.
+  const positionRef = useRef(clampResumeSeconds(startAt, playUrl.durationSec));
   const firstLoadRef = useRef(true);
+  // Monotonic id of the latest (effect-driven) reload request; stale async
+  // continuations from superseded effects must not touch UI state.
+  const loadSeqRef = useRef(0);
+  // Coalesces concurrent expiry signals into one in-flight playurl request.
+  const refreshInFlightRef = useRef<Promise<unknown> | null>(null);
+  // Count of automatic expiry refreshes consumed in the current episode.
+  const refreshBudgetRef = useRef(0);
+  const lastVideoIdRef = useRef<number | undefined>(undefined);
+  // Bumped by the manual Retry button to re-run the load effect.
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   // `pu` starts as the prop and is only replaced in place when a playurl refresh
   // is needed (expired links). New videos/parts remount this component entirely.
@@ -79,19 +105,47 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
     }
     const player = new CanvasPlayer(canvasRef.current, {
       onTime: (t) => {
-        lastTimeRef.current = t;
+        positionRef.current = t;
         setTime(t);
       },
       onDurationChange: setDuration,
-      onStateChange: setState,
-      onError: setErr,
+      onStateChange: (s) => {
+        setState(s);
+        // The fresh links are proven good once the replacement session plays;
+        // from then on a later genuine expiry gets a fresh refresh allowance.
+        if (s === 'playing') refreshBudgetRef.current = 0;
+      },
+      onError: (message) => setErr(message),
       onExpired: () => {
-        // Signed stream links expired — refetch playurl; the load effect below
-        // reloads and resumes at the current position.
-        api
+        // Signed stream links expired. Coalesce every expiry signal (both
+        // tracks can report 403; a quality switch can overlap a refresh) onto
+        // one playurl request, then let the pu-driven load effect perform the
+        // same session handoff as a quality switch, resuming at positionRef.
+        if (refreshInFlightRef.current) return;
+        if (refreshBudgetRef.current >= MAX_AUTO_REFRESHES) {
+          // The refreshed links expired again before playback recovered. Show
+          // the error and stop — never auto-retry into a reload loop. The user
+          // can use Retry or pick another quality.
+          setErr(
+            'Stream link expired and the automatic refresh did not restore playback. Use Retry or choose another quality.',
+          );
+          return;
+        }
+        refreshBudgetRef.current += 1;
+        const request = api
           .playurl(bvid, cid)
-          .then((fresh) => setPu(fresh))
-          .catch((e) => setErr('Stream link expired and refresh failed: ' + String(e)));
+          .then((fresh) => {
+            setErr('');
+            setPu(fresh);
+          })
+          .catch((e) => {
+            // Surface the failure; no automatic retry is scheduled here.
+            setErr('Stream link expired and refresh failed: ' + (e instanceof Error ? e.message : String(e)));
+          })
+          .finally(() => {
+            refreshInFlightRef.current = null;
+          });
+        refreshInFlightRef.current = request;
       },
     });
     player.setVolume(volume);
@@ -103,7 +157,13 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // (Re)load when the selected quality changes (videoId) or links refresh (pu).
+  // (Re)load when the selected quality changes (videoId), links refresh (pu),
+  // or the user presses Retry (reloadNonce). Every run is one explicit playback
+  // session: the resume position is computed once, clamped to the duration,
+  // and handed to CanvasPlayer.load() which owns the token-guarded resume seek.
+  // Rapid successive runs are invalidated by loadSeqRef; the player itself also
+  // bumps its session token inside load(), so an earlier incomplete load can
+  // never overwrite the last selection or leave pipelines/requests behind.
   useEffect(() => {
     const player = playerRef.current;
     if (!player || videoId === undefined) return;
@@ -112,10 +172,23 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
       setErr('No AVC video track available for this video.');
       return;
     }
-    const resumeTo = firstLoadRef.current ? startAt : lastTimeRef.current;
+
+    const isQualityChange = videoId !== lastVideoIdRef.current;
+    lastVideoIdRef.current = videoId;
+    if (isQualityChange) refreshBudgetRef.current = 0;
+
+    // First load resumes from watch history; every later reload (quality switch
+    // or expired-link refresh) resumes from the latest playback/seek position.
+    const rawPosition = firstLoadRef.current ? startAt : positionRef.current;
     firstLoadRef.current = false;
-    let cancelled = false;
-    (async () => {
+    const resumeTo = clampResumeSeconds(rawPosition, pu.durationSec);
+    positionRef.current = resumeTo;
+
+    const seq = ++loadSeqRef.current;
+    setErr('');
+    setState('buffering');
+
+    void (async () => {
       try {
         await player.load({
           videoUrl: v.url,
@@ -123,17 +196,22 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
           audioUrl: audio.url,
           audioBackupUrl: audio.backupUrl,
           durationSec: pu.durationSec,
+          resumeAt: resumeTo,
         });
-        if (!cancelled && resumeTo > 2) await player.seek(resumeTo);
       } catch (e) {
-        if (!cancelled) setErr(String(e));
+        if (seq === loadSeqRef.current) {
+          setErr('Failed to load stream: ' + (e instanceof Error ? e.message : String(e)));
+        }
       }
     })();
+
     return () => {
-      cancelled = true;
+      // This effect generation is superseded. The next effect's load() tears
+      // the old player session down synchronously (demuxers/decoders/nodes/
+      // requests); this token only guards the async continuation above.
+      loadSeqRef.current += 1;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [videoId, pu]);
+  }, [videoId, pu, reloadNonce, avcVideos, audio, startAt]);
 
   // Poll live stats while the overlay is visible.
   useEffect(() => {
@@ -154,8 +232,33 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
   };
 
   const onSeek = (t: number) => {
-    setTime(t);
-    void playerRef.current?.seek(t);
+    const clamped = clampResumeSeconds(t, duration);
+    // Record the seek intent immediately: if a quality switch or link refresh
+    // reloads right after this, the handoff resumes here rather than at the
+    // last periodic playback report.
+    positionRef.current = clamped;
+    setTime(clamped);
+    void playerRef.current?.seek(clamped);
+  };
+
+  // User-initiated quality switch: clear any prior failure and give the new
+  // explicit session a fresh expiry-refresh allowance. The effect is the single
+  // reload path shared with link refreshes.
+  const onSelectQuality = (id: number) => {
+    if (id === videoId) return;
+    refreshBudgetRef.current = 0;
+    setErr('');
+    setState('buffering');
+    setVideoId(id);
+  };
+
+  // Manual recovery after a load/refresh failure. This is user-driven, so it is
+  // the only retry path; nothing in the player retries automatically in a loop.
+  const onRetry = () => {
+    refreshBudgetRef.current = 0;
+    setErr('');
+    setState('buffering');
+    setReloadNonce((n) => n + 1);
   };
 
   const toggleFullscreen = () => {
@@ -215,8 +318,15 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
             </button>
           )}
           {err && (
-            <div className="cplayer-overlay cplayer-error">
-              <p>{err}</p>
+            <div
+              className="cplayer-overlay cplayer-error"
+              style={{ pointerEvents: 'auto', flexDirection: 'column', gap: '0.9rem' }}
+              role="alert"
+            >
+              <p style={{ margin: 0, maxWidth: '90%' }}>{err}</p>
+              <button className="part-btn" type="button" onClick={onRetry}>
+                Retry
+              </button>
             </div>
           )}
 
@@ -271,7 +381,8 @@ export function Player({ playUrl, bvid, cid, startAt = 0 }: PlayerProps) {
             <button
               key={q.id}
               className={'part-btn' + (q.id === videoId ? ' active' : '')}
-              onClick={() => setVideoId(q.id)}
+              type="button"
+              onClick={() => onSelectQuality(q.id)}
             >
               {q.label}
             </button>

@@ -73,8 +73,20 @@ export class Demuxer {
   private aborted = false;
   private eofSignaled = false;
   private gen = 0;
-  private resumeResolve: (() => void) | null = null;
-  private parkedResolve: (() => void) | null = null;
+  // The fetch loop is currently suspended at the pause checkpoint (no chunk
+  // request in flight).
+  private parked = false;
+  private parkResume: (() => void) | null = null;
+  // Waiters of pauseAndIdle(): resolved as soon as the loop reaches the
+  // checkpoint, when it exits, or when the demuxer is destroyed.
+  private idleWaiters = new Set<() => void>();
+  // The in-flight chunk request and its timeout, so destroy() can actually
+  // cancel the network request instead of leaving it running up to the timeout.
+  private activeCtrl: AbortController | null = null;
+  private chunkTimer: number | null = null;
+  // Set once the start() loop has terminated for any reason (403 expiry, fatal
+  // error, abort/gen change, EOF-park is NOT a termination).
+  private loopEnded = false;
   private readonly opts: DemuxerOptions;
 
   constructor(opts: DemuxerOptions) {
@@ -167,6 +179,7 @@ export class Demuxer {
   async start(startByte = 0): Promise<void> {
     this.offset = startByte;
     this.aborted = false;
+    this.loopEnded = false;
     this.gen++;
     const g = this.gen;
     try {
@@ -235,20 +248,30 @@ export class Demuxer {
       }
     } catch (e) {
       if (!this.aborted && g === this.gen) this.opts.onError(e);
+    } finally {
+      // Any exit (expired 403, fatal error, abort/superseded generation)
+      // releases pauseAndIdle() waiters so a seek/teardown never hangs.
+      this.loopEnded = true;
+      this.parked = false;
+      this.notifyIdle();
     }
   }
 
   /** One ranged chunk fetch with a hard timeout so a hung CDN can't stall us silently. */
   private async fetchChunk(offset: number): Promise<Response> {
     const ctrl = new AbortController();
+    this.activeCtrl = ctrl;
     const timer = window.setTimeout(() => ctrl.abort(new Error('chunk timeout')), FETCH_TIMEOUT_MS);
+    this.chunkTimer = timer;
     try {
       return await fetch(this.url, {
         headers: { Range: `bytes=${offset}-${offset + CHUNK - 1}` },
         signal: ctrl.signal,
       });
     } finally {
+      if (this.chunkTimer === timer) this.chunkTimer = null;
       clearTimeout(timer);
+      if (this.activeCtrl === ctrl) this.activeCtrl = null;
     }
   }
 
@@ -273,14 +296,29 @@ export class Demuxer {
     return false;
   }
 
+  /** Resolve every pauseAndIdle() waiter (the loop reached a checkpoint or exited). */
+  private notifyIdle(): void {
+    if (this.idleWaiters.size === 0) return;
+    const waiters = Array.from(this.idleWaiters);
+    this.idleWaiters.clear();
+    for (const resolve of waiters) {
+      try {
+        resolve();
+      } catch {
+        /* a waiter must never break the fetch loop */
+      }
+    }
+  }
+
   private waitWhilePaused(): Promise<void> | void {
     if (!this.paused) return;
     return new Promise<void>((resolve) => {
-      this.resumeResolve = resolve;
-      if (this.parkedResolve) {
-        this.parkedResolve();
-        this.parkedResolve = null;
-      }
+      // The loop is now at the pause checkpoint with no chunk request in
+      // flight. Wake idle waiters BEFORE storing the park resolver so that a
+      // seek continuation can safely call resume() once its await resolves.
+      this.parked = true;
+      this.notifyIdle();
+      this.parkResume = resolve;
     });
   }
 
@@ -289,12 +327,16 @@ export class Demuxer {
     this.paused = true;
   }
 
-  /** Pause and resolve once the fetch loop is idle (no in-flight request). */
+  /**
+   * Pause and resolve once the fetch loop is idle at a pause checkpoint (no
+   * in-flight request), or immediately if the loop has already exited.
+   * Multiple concurrent callers (overlapping seeks) all get resolved.
+   */
   pauseAndIdle(): Promise<void> {
     this.paused = true;
+    if (this.aborted || this.loopEnded || this.parked) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      if (this.resumeResolve) resolve();
-      else this.parkedResolve = resolve;
+      this.idleWaiters.add(resolve);
     });
   }
 
@@ -311,16 +353,35 @@ export class Demuxer {
 
   resume(): void {
     this.paused = false;
-    if (this.resumeResolve) {
-      this.resumeResolve();
-      this.resumeResolve = null;
+    if (this.parkResume) {
+      const resolve = this.parkResume;
+      this.parkResume = null;
+      this.parked = false;
+      resolve();
     }
   }
 
   destroy(): void {
     this.aborted = true;
     this.gen++;
-    this.resume();
+    this.loopEnded = true;
+    this.paused = true;
+    // Cancel the chunk timeout and abort the in-flight HTTP request so a torn
+    // down session leaves no network activity behind.
+    if (this.chunkTimer !== null) {
+      clearTimeout(this.chunkTimer);
+      this.chunkTimer = null;
+    }
+    if (this.activeCtrl) {
+      try {
+        this.activeCtrl.abort();
+      } catch {
+        /* ignore */
+      }
+      this.activeCtrl = null;
+    }
+    this.notifyIdle(); // unblock any seek waiting on pauseAndIdle()
+    this.resume(); // release a parked loop so it observes abort/gen and exits
     try {
       this.mp4.stop();
     } catch {

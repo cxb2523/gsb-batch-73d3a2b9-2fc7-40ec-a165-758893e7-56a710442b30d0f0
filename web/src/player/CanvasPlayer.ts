@@ -23,7 +23,18 @@ export interface LoadOptions {
   audioUrl: string;
   audioBackupUrl?: string;
   durationSec: number;
+  /**
+   * Position (seconds) to resume at once this session's pipeline is up.
+   * Quality switches and signed-link refreshes both hand their pre-reload
+   * position here — every reload is one session with one handoff rule.
+   * Clamped to [0, durationSec]; values at/below INITIAL_RESUME_MIN_SEC
+   * start from the beginning.
+   */
+  resumeAt?: number;
 }
+
+/** Initial resume targets nearer the start than this are not seeked (start at 0). */
+const INITIAL_RESUME_MIN_SEC = 2;
 
 // Read-ahead window (seconds of demuxed-but-undecoded data to keep buffered).
 const BUFFER_HIGH = 30;
@@ -113,6 +124,18 @@ export class CanvasPlayer {
   private stallRecoveries = 0;
   private lastTimeReportMs = 0;
   private expiredSignaled = false;
+  // A 403/410 expired the current links and the caller is fetching fresh
+  // playurl. The dead fetch loops must not be revived by backpressure/watchdog
+  // while the replacement session is being prepared.
+  private expiryPending = false;
+  // Monotonic playback-session token: every load() bumps it; every pipeline
+  // callback and async seek continuation captures the token of the session it
+  // belongs to and is ignored once a newer session exists. This is what makes
+  // rapid quality switches end with exactly the last selection's pipeline.
+  private sessionSeq = 0;
+  // Monotonic seek token: only the newest seek may run its reposition critical
+  // section; older overlapping seeks bail out after their idle wait.
+  private seekSeq = 0;
   private suppressAudioElementPause = false;
   private suppressAudioContextState = false;
   private audioContextTransitionToken = 0;
@@ -170,6 +193,12 @@ export class CanvasPlayer {
   }
 
   async load(opts: LoadOptions): Promise<void> {
+    // Open a new playback session BEFORE tearing the old one down: every stale
+    // callback/continuation captured the previous token and will now be dropped.
+    const session = ++this.sessionSeq;
+    this.seekSeq++; // invalidate any seek still in flight from the old session
+    this.seeking = false;
+    this.expiryPending = false;
     this.teardownPipeline();
     this.durationSec = opts.durationSec;
     this.cb.onDurationChange?.(this.durationSec);
@@ -186,50 +215,104 @@ export class CanvasPlayer {
     this.droppedFrames = 0;
     this.statsMark = { t: performance.now(), rendered: 0, decoded: 0 };
     this.setState('buffering');
-    report('info', 'player', `load duration=${opts.durationSec}s`);
+    report('info', 'player', `load session=${session} duration=${opts.durationSec}s resumeAt=${opts.resumeAt ?? 0}`);
 
-    this.setupDecoders();
+    this.setupDecoders(session);
 
     this.videoDemuxer = new Demuxer({
       url: opts.videoUrl,
       backupUrl: opts.videoBackupUrl,
       kind: 'video',
-      onConfig: (c) => this.configureVideo(c as VideoConfig),
-      onSample: (s) => this.encodedVideo.push(s),
-      onDone: () => (this.videoDone = true),
-      onError: (e) => this.fail('video: ' + errMsg(e)),
+      onConfig: (c) => {
+        if (session === this.sessionSeq) this.configureVideo(c as VideoConfig);
+      },
+      onSample: (s) => {
+        if (session === this.sessionSeq) this.encodedVideo.push(s);
+      },
+      onDone: () => {
+        if (session === this.sessionSeq) this.videoDone = true;
+      },
+      onError: (e) => {
+        if (session === this.sessionSeq) this.fail('video: ' + errMsg(e));
+      },
       onEvent: (m) => report('warn', 'demux', m),
-      onExpired: () => this.handleExpired(),
+      onExpired: () => {
+        if (session === this.sessionSeq) this.handleExpired();
+      },
     });
     this.audioDemuxer = new Demuxer({
       url: opts.audioUrl,
       backupUrl: opts.audioBackupUrl,
       kind: 'audio',
-      onConfig: (c) => this.configureAudio(c as AudioConfig),
-      onSample: (s) => this.encodedAudio.push(s),
-      onDone: () => (this.audioDone = true),
-      onError: (e) => this.fail('audio: ' + errMsg(e)),
+      onConfig: (c) => {
+        if (session === this.sessionSeq) this.configureAudio(c as AudioConfig);
+      },
+      onSample: (s) => {
+        if (session === this.sessionSeq) this.encodedAudio.push(s);
+      },
+      onDone: () => {
+        if (session === this.sessionSeq) this.audioDone = true;
+      },
+      onError: (e) => {
+        if (session === this.sessionSeq) this.fail('audio: ' + errMsg(e));
+      },
       onEvent: (m) => report('warn', 'demux', m),
-      onExpired: () => this.handleExpired(),
+      onExpired: () => {
+        if (session === this.sessionSeq) this.handleExpired();
+      },
     });
 
     void this.videoDemuxer.start(0);
     void this.audioDemuxer.start(0);
     this.audioTimer = window.setInterval(() => this.tick(), AUDIO_TICK_MS);
     this.loop();
+
+    // Single handoff rule for both quality switches and expired-link refreshes:
+    // position is clamped to the known duration and applied as the first seek
+    // of THIS session, token-guarded like every other seek.
+    const resumeTo = clampResumeTime(opts.resumeAt ?? 0, opts.durationSec);
+    if (resumeTo > INITIAL_RESUME_MIN_SEC) {
+      void this.seek(resumeTo, session);
+    }
   }
 
   // ---------- decoder setup ----------
 
-  private setupDecoders() {
+  private setupDecoders(session: number) {
     this.needVideoKey = true;
     this.videoDecoder = new VideoDecoder({
-      output: (frame) => this.onVideoFrame(frame),
-      error: (e) => this.fail('video decoder: ' + e.message),
+      output: (frame) => {
+        // A decoder from a superseded session can still emit a final frame;
+        // close it so the hardware surface is released and never paint it.
+        if (session !== this.sessionSeq) {
+          try {
+            frame.close();
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        this.onVideoFrame(frame);
+      },
+      error: (e) => {
+        if (session === this.sessionSeq) this.fail('video decoder: ' + e.message);
+      },
     });
     this.audioDecoder = new AudioDecoder({
-      output: (data) => this.decodedAudio.push(data),
-      error: (e) => this.fail('audio decoder: ' + e.message),
+      output: (data) => {
+        if (session !== this.sessionSeq) {
+          try {
+            data.close();
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        this.decodedAudio.push(data);
+      },
+      error: (e) => {
+        if (session === this.sessionSeq) this.fail('audio decoder: ' + e.message);
+      },
     });
   }
 
@@ -351,7 +434,7 @@ export class CanvasPlayer {
    * recovers by reinitializing the decode pipeline at the current position.
    */
   private watchdog() {
-    if (this.state !== 'playing' || this.seeking) return;
+    if (this.state !== 'playing' || this.seeking || this.expiryPending) return;
     const pendingInput =
       this.vIdx < this.encodedVideo.length || (this.videoDecoder?.decodeQueueSize ?? 0) > 0 || !this.videoDone;
     if (!pendingInput || this.frameQueue.length > 0) return;
@@ -474,16 +557,24 @@ export class CanvasPlayer {
    * of pretending to play on a frozen first frame.
    */
   private resumeAudio() {
-    this.resumeFetchers();
+    const session = this.sessionSeq;
+    // A seek's critical section resumes the fetchers itself; don't let an
+    // audio/prime resume unpause the demuxers before the seek reaches its
+    // parked checkpoint (that would make pauseAndIdle wait forever).
+    if (!this.seeking) this.resumeFetchers();
     Promise.all([this.resumeAudioContext(), this.audioEl.play()])
       .then(() => {
+        // A newer session (or an expiry refresh) owns the state now.
+        if (session !== this.sessionSeq || this.expiryPending) return;
         if (this.audioCtx.state === 'running' && !this.audioEl.paused) {
           if (this.state !== 'ended') this.setState('playing');
         } else {
           this.setState('paused');
         }
       })
-      .catch(() => this.setState('paused'));
+      .catch(() => {
+        if (session === this.sessionSeq && !this.expiryPending) this.setState('paused');
+      });
   }
 
   private resumeAudioContext(): Promise<void> {
@@ -632,6 +723,7 @@ export class CanvasPlayer {
 
   private manageAudioContinuity(clock: number) {
     if (!this.wantPlaying || this.ctxStartTime === null || this.state === 'ended' || this.state === 'error') return;
+    if (this.expiryPending) return; // the refresh reload replaces this pipeline
 
     const readyAhead = this.audioReadyAheadSec(clock);
     if (this.state === 'playing' && readyAhead < AUDIO_UNDERRUN_GUARD && !this.audioDone) {
@@ -670,9 +762,16 @@ export class CanvasPlayer {
   }
 
   private handleExpired() {
-    if (this.expiredSignaled) return; // one refresh per load
+    if (this.expiredSignaled) return; // one expiry signal per loaded session
     this.expiredSignaled = true;
+    this.expiryPending = true;
     report('warn', 'player', 'stream url expired (403) — requesting fresh playurl');
+    // Show the buffering spinner immediately, while the playurl refetch is in
+    // flight; the replacement load() owns the next state transition.
+    this.setState('buffering');
+    // Stop issuing further chunks on the dead links; backpressure/watchdog are
+    // gated on expiryPending so they cannot resume or seek these loops.
+    this.pauseFetchers();
     this.cb.onExpired?.();
   }
 
@@ -694,7 +793,7 @@ export class CanvasPlayer {
   }
 
   private manageBackpressure() {
-    if (this.seeking) return; // don't fight the seek's pause/seekTo/resume sequence
+    if (this.seeking || this.expiryPending) return; // don't fight seek/refresh handoff
     if (!this.wantPlaying) {
       this.pauseFetchers();
       return;
@@ -766,7 +865,10 @@ export class CanvasPlayer {
 
   play() {
     this.wantPlaying = true;
-    this.resumeFetchers();
+    // While a seek/reload handoff is in its idle critical section the seek owns
+    // the demuxer pause/resume sequence; an external resume here could make the
+    // fetch loop skip its parked checkpoint and hang the seek.
+    if (!this.seeking) this.resumeFetchers();
     if (this.ctxStartTime === null) {
       // Not primed yet — maybePrime will start playback. But this call usually
       // comes from a user gesture, so spend it now to unlock the audio pipeline;
@@ -812,25 +914,53 @@ export class CanvasPlayer {
     this.gain.gain.value = this.volume;
   }
 
-  async seek(seconds: number) {
-    if (!this.videoDemuxer || !this.audioDemuxer) return;
-    const t = Math.max(0, Math.min(seconds, this.durationSec));
+  /**
+   * Reposition the session to `seconds` (clamped to the known duration).
+   *
+   * Every seek captures the current session token and a fresh seek token. After
+   * the demuxers reach idle, a seek whose session was replaced (a newer load)
+   * or whose seek was superseded (a newer seek, e.g. rapid scrubbing) bails
+   * out without touching the pipeline — so stale seeks can never reset the
+   * newest session's decoders or move its clock back to an old position.
+   */
+  async seek(seconds: number, sessionHint?: number): Promise<void> {
+    const session = sessionHint ?? this.sessionSeq;
+    const seekId = ++this.seekSeq;
+    const t = clampResumeTime(seconds, this.durationSec);
+    const vdm = this.videoDemuxer;
+    const adm = this.audioDemuxer;
+    if (!vdm || !adm) return;
+    if (session !== this.sessionSeq) return;
+    if (this.expiryPending) {
+      // Links are dead and a refresh/reload is underway; the replacement load
+      // carries this position as resumeAt. The exited fetch loops cannot seek.
+      return;
+    }
+
     this.seeking = true;
     this.setState('buffering');
 
     try {
-      await Promise.all([this.videoDemuxer.pauseAndIdle(), this.audioDemuxer.pauseAndIdle()]);
-      this.videoDemuxer.seekTo(t);
-      this.audioDemuxer.seekTo(t);
+      await Promise.all([vdm.pauseAndIdle(), adm.pauseAndIdle()]);
+      if (session !== this.sessionSeq || seekId !== this.seekSeq || this.expiryPending) return;
+
+      vdm.seekTo(t);
+      adm.seekTo(t);
 
       this.resetDecodeState();
       this.baseMediaTime = t;
       this.ctxStartTime = null;
 
-      this.videoDemuxer.resume();
-      this.audioDemuxer.resume();
+      vdm.resume();
+      adm.resume();
+    } catch (e) {
+      if (session === this.sessionSeq && seekId === this.seekSeq) {
+        this.fail('seek: ' + errMsg(e));
+      }
     } finally {
-      this.seeking = false;
+      // Only the newest seek owns the seeking flag; superseded seeks must not
+      // clear it while the winning seek is still in its critical section.
+      if (seekId === this.seekSeq && session === this.sessionSeq) this.seeking = false;
     }
   }
 
@@ -884,6 +1014,7 @@ export class CanvasPlayer {
     this.raf = 0;
     if (this.audioTimer) clearInterval(this.audioTimer);
     this.audioTimer = 0;
+    this.seeking = false;
     this.videoDemuxer?.destroy();
     this.audioDemuxer?.destroy();
     this.videoDemuxer = null;
@@ -994,6 +1125,7 @@ export class CanvasPlayer {
   }
 
   private fail(message: string) {
+    if (this.destroyed) return;
     report('error', 'player', message);
     this.cb.onError?.(message);
     this.setState('error');
@@ -1002,6 +1134,17 @@ export class CanvasPlayer {
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Clamp a resume/seek position into the valid timeline: non-negative and at
+ * most the known duration. A missing/unknown duration only bounds the low end
+ * (the decoder/demuxer still resolves the exact keyframe via sidx).
+ */
+function clampResumeTime(t: number, durationSec: number): number {
+  if (!Number.isFinite(t) || t < 0) return 0;
+  if (Number.isFinite(durationSec) && durationSec > 0) return Math.min(t, durationSec);
+  return t;
 }
 
 function audioContextClass(): typeof AudioContext {

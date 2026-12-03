@@ -44,3 +44,71 @@ will watch the `src` directory for changes and serve the most recent version of 
 
 To build a minified and optimized build, run `npm run build`, which will output everything to `dst`, ready to be
 published. To preview this build, run `npm run preview` to open a server on port 4173 on localhost.
+
+## Music selection concurrency
+
+The music panel's "select -> load -> apply -> play/pause" chain is coordinated by
+[`src/music/MusicSelectionController.ts`](src/music/MusicSelectionController.ts). Every change of the song
+dropdown is a new load intent with a monotonic identity; only the result of the latest intent is allowed to write
+the `OrganyaMusicPlayer`. Results of superseded selections, and of selections cancelled by Stop, are discarded
+before they can touch the current song, playback state or position.
+
+A few guarantees follow from that design:
+
+- **One freshness gate for cache hits and cache misses.** Successfully parsed songs are kept in a
+  `Map` cache, but a cached song goes through the same "is this intent still the latest?" check as a
+  network-loaded one before being applied.
+- **Failures stay on the previous usable state.** When the fetch returns a non-ok response or parsing throws,
+  the failed result is never assigned to the player; the dropdown is rolled back to the last committed song and
+  the error is shown in the existing `.status` area and/or written to the console.
+- **Stop cancels the pending switch.** Pressing Stop while a song is loading clears the active intent, calls
+  `pause()` and resets the position to `0`, and rolls the dropdown back to the committed song. Any late load
+  result then fails the gate and cannot resume playback.
+- The `OrganyaMusicPlayer` song/state/position semantics and the Cave Story percussion instrument correction
+  (now in [`src/music/loadOrganyaSong.ts`](src/music/loadOrganyaSong.ts), applied to tracks 8..15) are unchanged;
+  `src/main.ts` only wires the DOM events to the controller.
+
+## Running the concurrency tests
+
+The repository ships a dependency-free test suite built on Node's built-in test runner
+(`node:test`). It uses a loader with manually controlled deferred promises (controllable-latency fake data),
+recording fakes for the player/view, and an integration test that drives the real `OrganyaMusicPlayer` with a
+fake `AudioContext`. It covers the three required scenarios — rapid consecutive switching, Stop during loading,
+and selecting again after a load failure — plus cache-gate parity, stale-failure handling and Stop with no
+pending load.
+
+The tests run on Node.js 24 (native TypeScript type stripping; no `npm install` required for the tests
+themselves):
+
+```sh
+npm test
+# or, equivalently:
+node --import ./test/register-ts-js-hook.mjs --test \
+  test/musicSelectionController.test.mjs test/loadOrganyaSong.test.mjs
+```
+
+`npm test` runs the two suites below (the controller concurrency suite and the
+loader pipeline suite) and exits non-zero if any check fails; add new
+`*.test.mjs` files to the script's file list to include them.
+
+The main concurrency suite can also be run on its own (it only imports modules with `import type`, so no
+resolve hook is needed):
+
+```sh
+npm run test:controller
+# or:
+node --test test/musicSelectionController.test.mjs
+```
+
+The loader tests (`test/loadOrganyaSong.test.mjs`) exercise the real fetch/parse/correction pipeline with a fake
+`fetch` and a hand-built minimal valid Org-01 binary, including non-ok HTTP responses, parse errors and the
+percussion instrument remapping. The small `test/resolve-ts-js-hook.mjs` hook maps the project's TypeScript
+`.js` import specifiers to the corresponding `.ts` sources for Node.
+
+Type checking the `src/` tree (the same strict configuration used by `npm run build`):
+
+```sh
+npm install   # only needed for the TypeScript compiler / Vite
+npm run typecheck
+```
+

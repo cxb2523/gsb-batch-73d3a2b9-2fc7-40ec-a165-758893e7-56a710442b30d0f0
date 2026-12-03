@@ -3,7 +3,8 @@ import { readPixToneParameters } from "./pixTone/readPixToneParameters.js"
 import { renderPixToneSample } from "./pixTone/renderPixToneSample.js"
 import { OrganyaMusicPlayer } from "./organya/OrganyaMusicPlayer.js"
 import type { OrganyaSong } from "./organya/OrganyaSong.js"
-import { readOrganyaSong } from "./organya/readOrganyaSong.js"
+import { MusicSelectionController } from "./music/MusicSelectionController.js"
+import { createOrganyaSongLoader } from "./music/loadOrganyaSong.js"
 
 const audioContext = new Lazy(() => new AudioContext({ latencyHint: "interactive" }))
 
@@ -183,6 +184,10 @@ const percussionSamples = [
   sfxSamples.get("155"),
 ]
 
+// Notice (load failure / stop cancellation) shown in place of the position
+// readout until the next successful song application clears it.
+let musicNotice: string | undefined
+
 const musicPlayer = new Lazy<OrganyaMusicPlayer>(() => {
   const musicPlayer = new OrganyaMusicPlayer(audioContext.value, melodyWaveformData, percussionSamples)
 
@@ -192,7 +197,7 @@ const musicPlayer = new Lazy<OrganyaMusicPlayer>(() => {
   gainNode.connect(audioContext.value.destination)
 
   function updateStatusText() {
-    musicStatus.textContent = musicPlayer.position.toFixed(3)
+    musicStatus.textContent = musicNotice !== undefined ? musicNotice : musicPlayer.position.toFixed(3)
     requestAnimationFrame(updateStatusText)
   }
   updateStatusText()
@@ -200,44 +205,57 @@ const musicPlayer = new Lazy<OrganyaMusicPlayer>(() => {
   return musicPlayer
 })
 
+// Cache of successfully parsed songs. The coordinator owns the concurrency
+// rules: cache hits and misses are both gated by "is this still the latest
+// selection intent?".
 const songCache = new Map<string, OrganyaSong>()
 
-async function setSelectedSong(): Promise<void> {
-  const selectedSongKey = musicOptions.value
-  let song = songCache.get(selectedSongKey)
-  if (song == undefined) {
-    const res = await fetch(new URL(`./data/ORG/${selectedSongKey}`, import.meta.url))
-    if (!res.ok) {
-      throw new Error("Failed to fetch Organya song.")
+const loadOrganyaSong = createOrganyaSongLoader({
+  resolveUrl: key => new URL(`./data/ORG/${key}`, import.meta.url),
+  logger: (level, message) => {
+    if (level === "warning") {
+      console.warn(message)
+    } else {
+      console.error(message)
     }
-    song = readOrganyaSong(await res.arrayBuffer(), (level, message) => {
-      if (level === "warning") {
-        console.warn(message)
-      } else {
-        console.error(message)
-      }
-    })
-    // In Cave Story, percussion instrument types are fixed (unlike in other Organya implementations), so we need to
-    // modify the percussion tracks to get the expected sounds.
-    for (let i = 8; i < song.tracks.length; i++) {
-      ;(song.tracks[i] as { instrument: number }).instrument = i - 8
-    }
-    songCache.set(selectedSongKey, song)
-  }
-  if (musicPlayer.value.song !== song) {
-    musicPlayer.value.song = song
-  }
-}
+  },
+})
 
-musicOptions.addEventListener("change", setSelectedSong)
-musicControls.addEventListener("submit", async e => {
+const musicController = new MusicSelectionController({
+  player: () => musicPlayer.value,
+  loadSong: loadOrganyaSong,
+  cache: songCache,
+  view: {
+    setSelectedKey: key => {
+      musicOptions.value = key
+    },
+    showNotice: message => {
+      musicNotice = message
+    },
+    clearNotice: () => {
+      musicNotice = undefined
+    },
+  },
+  logError: (message, error) => {
+    console.error(message, error)
+  },
+})
+
+musicOptions.addEventListener("change", () => {
+  // Every dropdown change is a new load intent. The coordinator discards any
+  // result belonging to a superseded or cancelled intent before it can reach
+  // the player.
+  musicController.select(musicOptions.value)
+})
+
+musicControls.addEventListener("submit", e => {
   e.preventDefault()
-  await setSelectedSong()
   if (e.submitter === musicStop) {
-    musicPlayer.value.pause()
-    musicPlayer.value.position = 0
+    // Stop cancels the pending switch, pauses and zeroes the position; late
+    // load results are dropped and can never resume playback.
+    musicController.stop()
   } else {
-    musicPlayer.value.state === "paused" ? musicPlayer.value.play() : musicPlayer.value.pause()
+    musicController.togglePlayPause(musicOptions.value)
   }
 })
 

@@ -18,6 +18,22 @@ export default class VideoRoll {
 
     static audioController: Audiohacker[] = [];
 
+    /**
+     * controller of each video element, used to keep the audio graph in sync
+     * with the videoElements set (and to avoid creating duplicated sources)
+     */
+    static audioVideoControllers: Map<HTMLVideoElement, Audiohacker> = new Map();
+
+    /**
+     * media element sources already created for the current AudioContext.
+     * A media element can only create one source node per context, so keep
+     * the node around if the video is removed and inserted again.
+     */
+    static audioSourceNodes: WeakMap<
+        HTMLVideoElement,
+        { context: AudioContext; node: MediaElementAudioSourceNode }
+    > = new WeakMap();
+
     static videoElements: Set<HTMLVideoElement> = new Set();
 
     static documents: Document[] = [];
@@ -200,10 +216,15 @@ export default class VideoRoll {
      * @returns 
      */
     static setVideo(videos: HTMLVideoElement[]) {
+        const nextVideos = new Set(videos);
+        let changed = false;
+
         this.videoElements.forEach((item) => {
-            // @ts-ignore
-            if (!videos.some((v) => v === item)) {
+            // removed videos: the controller/source are reclaimed below by
+            // syncAudioControllers, and they are dropped from the set here
+            if (!nextVideos.has(item)) {
                 this.videoElements.delete(item);
+                changed = true;
             }
         })
 
@@ -219,9 +240,19 @@ export default class VideoRoll {
             if (this.videoElements.has(video)) continue;
 
             this.videoElements.add(video);
+            changed = true;
         }
 
         this.setVideoNumbers();
+
+        if (changed) {
+            // the video set changed: let the audio graph pick up the new
+            // videos (and release the removed ones), then re-apply the style
+            this.syncAudioControllers();
+            this.applyVideoStyle();
+        }
+
+        return this;
     }
 
     static setVideoNumbers(): void {
@@ -281,40 +312,90 @@ export default class VideoRoll {
         rollConfig: IRollConfig
     ) {
         this.setRollConfig(rollConfig);
-        const { deg, flip, scale, zoom, move, filter, focus, pictureInPicture } = rollConfig;
+        this.applyVideoStyle(rollConfig);
+
+        this.updateFocus(this.realVideoPlayer.player as HTMLVideoElement, rollConfig.focus);
+        this.togglePictureInPicture(rollConfig.pictureInPicture);
+
+        return this;
+    }
+
+    /**
+     * keep the injected style, the video class and the data-roll marker in
+     * sync with the current config and the current videoElements set
+     */
+    static applyVideoStyle(rollConfig: IRollConfig = this.rollConfig) {
+        if (!rollConfig) return this;
+
+        const { deg, flip, scale, zoom, move, filter, focus } = rollConfig;
+
+        const checkedVideos: HTMLVideoElement[] = [];
 
         const videos = this.videoElements.values();
         for (const target of videos) {
             if (target.dataset.rollCheck === 'false') {
-                target.classList.remove("video-roll-deg-scale");
-                target.setAttribute("data-roll", "false");
+                // an unchecked video must not keep any rotate style/marker
+                if (target.classList.contains("video-roll-deg-scale")) {
+                    target.classList.remove("video-roll-deg-scale");
+                }
+                if (target.dataset.roll !== 'false') {
+                    target.setAttribute("data-roll", "false");
+                }
                 this.toggleLoop(target, false);
                 continue;
             };
 
-            const dom = target;
-
-            let scaleNum: [number, number] = [1, 1];
-
-            if (rollConfig.isAutoChangeSize) {
-                scaleNum = this.rollConfig.isInit || scale.mode === 'custom' ? scale.values : this.getScaleNumber(target, deg);
-            }
-
-            this.rollConfig.scale.values = scaleNum;
-            this.rollConfig.document = { title: document.title };
-            this.documents.forEach((doc) => {
-                if (!this.isExistStyle(doc)) return;
-                this.replaceClass({ deg, flip, scale: scaleNum, zoom, move, filter, focus }, doc);
-            });
-
-            dom.classList.add("video-roll-deg-scale");
-            dom.setAttribute("data-roll", "true");
-
-            this.toggleLoop(dom, rollConfig.loop);
+            checkedVideos.push(target);
         }
 
-        this.updateFocus(this.realVideoPlayer.player as HTMLVideoElement, focus);
-        this.togglePictureInPicture(pictureInPicture);
+        // auto scale only applies when the option is on and neither the
+        // config is being initialized nor the user set a custom scale;
+        // otherwise the user configured scale values are used
+        const primaryVideo =
+            checkedVideos.find((video) => video === this.realVideoPlayer.player) ?? checkedVideos[0];
+
+        let scaleNum: [number, number] = scale.values ?? [1, 1];
+
+        if (
+            primaryVideo &&
+            rollConfig.isAutoChangeSize &&
+            !rollConfig.isInit &&
+            scale.mode !== 'custom'
+        ) {
+            scaleNum = this.getScaleNumber(primaryVideo, deg);
+        }
+
+        this.rollConfig.scale.values = scaleNum;
+        this.writeStyleForScale({ deg, flip, scale: scaleNum, zoom, move, filter, focus });
+
+        checkedVideos.forEach((dom) => {
+            dom.classList.add("video-roll-deg-scale");
+            dom.setAttribute("data-roll", "true");
+            this.toggleLoop(dom, rollConfig.loop);
+        });
+
+        return this;
+    }
+
+    /**
+     * write the rotate style into every known document
+     */
+    static writeStyleForScale(options: {
+        deg: number,
+        flip: Flip,
+        scale: [number, number],
+        zoom: number,
+        move: IMove,
+        filter: IFilter,
+        focus: Focus
+    }) {
+        this.rollConfig.document = {
+            title: typeof document !== 'undefined' ? document.title : (this.rollConfig.document?.title ?? '')
+        };
+        this.documents.forEach((doc) => {
+            if (!this.isExistStyle(doc)) return;
+            this.replaceClass(options, doc);
+        });
 
         return this;
     }
@@ -337,6 +418,20 @@ export default class VideoRoll {
         sendRuntimeMessage(this.rollConfig.tabId, { type: ActionType.MUTED, muted: this.rollConfig.muted })
     }
 
+    /**
+     * whether audio processing is needed by the current config
+     */
+    static isAudioNeeded() {
+        if (!this.rollConfig) return false;
+
+        const { pitch, volume } = this.rollConfig;
+
+        return Boolean(pitch?.on || volume !== 1);
+    }
+
+    /**
+     * reset the audible effects without tearing down the audio graph
+     */
     static resetAudio() {
         this.audioController.forEach((v) => {
             v.setPitchOffset(0);
@@ -345,6 +440,219 @@ export default class VideoRoll {
         this.videoElements.forEach((video) => {
             (video as HTMLMediaElement).playbackRate = 1;
         })
+        return this;
+    }
+
+    /**
+     * whether the given context can still be used
+     */
+    static isAudioContextAlive(ctx: AudioContext | null): ctx is AudioContext {
+        return Boolean(ctx && ctx.state !== 'closed');
+    }
+
+    static clearAudioControllers() {
+        this.audioVideoControllers.forEach((controller) => {
+            try {
+                controller.disconnect();
+            } catch (err) {
+                console.debug(err);
+            }
+        });
+
+        this.audioVideoControllers.clear();
+        this.audioController = [];
+        this.audioSourceNodes = new WeakMap();
+    }
+
+    /**
+     * destroy the audio graph: stop controllers, close the context and reset
+     * the cached source nodes so a restart builds a fresh graph
+     */
+    static destroyAudio() {
+        this.clearAudioControllers();
+
+        if (this.audioCtx) {
+            try {
+                if (this.audioCtx.state !== 'closed') {
+                    this.audioCtx.close?.();
+                }
+            } catch (err) {
+                console.debug(err);
+            }
+        }
+
+        this.audioCtx = null;
+        return this;
+    }
+
+    static async ensureAudioContext() {
+        if (!this.isAudioContextAlive(this.audioCtx)) {
+            if (this.audioCtx) {
+                // closed contexts can't be reused, drop the stale controllers
+                this.clearAudioControllers();
+            }
+
+            this.audioCtx = new AudioContext();
+        }
+
+        const audioCtx = this.audioCtx;
+
+        if (audioCtx.state !== 'running') {
+            await audioCtx.resume();
+        }
+
+        return audioCtx;
+    }
+
+    /**
+     * remove controllers whose video element is no longer in videoElements
+     * and create controllers for the videos that don't have one yet. the
+     * current pitch/volume are applied to the new controllers immediately.
+     */
+    static syncAudioControllers() {
+        const audioCtx = this.audioCtx;
+
+        if (!this.isAudioContextAlive(audioCtx)) return this;
+
+        this.audioVideoControllers.forEach((controller, video) => {
+            if (this.videoElements.has(video)) return;
+
+            try {
+                controller.disconnect();
+            } catch (err) {
+                console.debug(err);
+            }
+
+            this.audioVideoControllers.delete(video);
+        });
+
+        this.videoElements.forEach((video) => {
+            if (this.audioVideoControllers.has(video)) return;
+
+            const node = this.getAudioSourceNode(audioCtx, video);
+            if (!node) return;
+
+            let controller: Audiohacker;
+            try {
+                controller = new Audiohacker(audioCtx, node);
+            } catch (err) {
+                // some destructured test doubles or partial environments may
+                // not support a full audio graph; keep the source node cached
+                console.debug(err);
+                return;
+            }
+
+            const pitch = this.rollConfig?.pitch;
+            const volume = this.rollConfig?.volume ?? 1;
+            try {
+                controller.setPitchOffset(pitch?.on ? pitch.value : 0);
+                controller.setVolume(volume);
+            } catch (err) {
+                console.debug(err);
+            }
+
+            this.audioVideoControllers.set(video, controller);
+        });
+
+        // the public array mirrors the per-video map exactly: one controller
+        // per managed video, so repeated updates can't grow it
+        this.audioController = Array.from(this.audioVideoControllers.values());
+
+        return this;
+    }
+
+    /**
+     * create (or reuse) the MediaElementSource of a video for the given
+     * context. a MediaElementSource can't be created twice for the same
+     * media element in the same context, so reuse the cached one.
+     */
+    static getAudioSourceNode(audioCtx: AudioContext, video: HTMLVideoElement) {
+        const cached = this.audioSourceNodes.get(video);
+
+        if (cached && cached.context === audioCtx) {
+            return cached.node;
+        }
+
+        try {
+            const node = audioCtx.createMediaElementSource(video as HTMLMediaElement);
+            this.audioSourceNodes.set(video, { context: audioCtx, node });
+            return node;
+        } catch (err) {
+            console.debug(err);
+            return null;
+        }
+    }
+
+    static createAudiohacker() {
+        if (!this.isAudioContextAlive(this.audioCtx)) return this;
+
+        this.syncAudioControllers();
+
+        // keep the public controller array bounded: it must never grow
+        // beyond one controller per video element on repeated updates
+        this.audioController = Array.from(this.audioVideoControllers.values());
+
+        return this;
+    }
+
+    /**
+     * update pitch
+     * @returns
+     */
+    static async updatePitch() {
+        const { on, value } = this.rollConfig.pitch;
+
+        try {
+            if (!on) {
+                // pitch disabled: keep the graph alive (it may still be used
+                // by the volume boost) and just reset the pitch offset
+                this.audioController.forEach((v) => {
+                    v.setPitchOffset(0);
+                })
+                return this;
+            }
+
+            await this.ensureAudioContext();
+
+            this.syncAudioControllers();
+
+            this.audioController.forEach((v) => {
+                v.setPitchOffset(value);
+            })
+        } catch (err) {
+            console.debug(err);
+        }
+
+        return this;
+    }
+
+    /**
+     * update volume
+     * @returns
+     */
+    static async updateVolume() {
+        const volume = this.rollConfig.volume;
+
+        try {
+            // no pitch and no volume boost: nothing needs an audio graph
+            if (volume === 1 && !this.isAudioNeeded() && !this.isAudioContextAlive(this.audioCtx)) {
+                return this;
+            }
+
+            if (!this.isAudioContextAlive(this.audioCtx)) {
+                await this.ensureAudioContext();
+            }
+
+            this.syncAudioControllers();
+
+            this.audioController.forEach((v) => {
+                v.setVolume(volume);
+            });
+        } catch (err) {
+            console.debug(err);
+        }
+
+        return this;
     }
 
     static getFilterStyle(filter: IFilter) {
@@ -522,6 +830,8 @@ export default class VideoRoll {
      * @returns
      */
     static updateFocus(video: HTMLVideoElement, focus: Focus) {
+        if (typeof document === 'undefined') return this;
+
         const mask = document.getElementById('video-roll-root-mask');
         const focusStyle = document.getElementById('video-roll-focus-style') as HTMLStyleElement;
     
@@ -585,89 +895,6 @@ export default class VideoRoll {
         return this;
     }
 
-    static createAudiohacker() {
-        const audioCtx = this.audioCtx as AudioContext;
-        if (!audioCtx) return;
-
-        this.videoElements.forEach((video) => {
-            const node = audioCtx.createMediaElementSource(video as HTMLMediaElement);
-            this.audioController.push(new Audiohacker(audioCtx, node));
-        });
-    }
-
-    /**
-     * update pitch
-     * @returns 
-     */
-    static async updatePitch() {
-        const { on, value } = this.rollConfig.pitch;
-
-        try {
-            if (!on && this.audioController.length) {
-                // set to 0
-                this.audioController.forEach((v) => {
-                    v.setPitchOffset(value);
-                })
-                return this;
-            };
-
-            if (!on && !this.audioCtx) {
-                return this;
-            }
-
-            if (!this.audioCtx) {
-                this.audioCtx = new AudioContext();
-                const { audioCtx } = this;
-
-                if (audioCtx.state !== 'running') {
-                    await audioCtx.resume();
-                }
-
-                this.createAudiohacker();
-            }
-
-            if (this.audioController.length && on) {
-                this.audioController.forEach((v) => {
-                    v.setPitchOffset(value);
-                })
-            }
-        } catch (err) {
-            console.debug(err);
-        }
-
-        return this;
-    }
-
-    /**
-     * update volume
-     * @returns 
-     */
-    static async updateVolume() {
-        const volume = this.rollConfig.volume;
-
-        try {
-            if (volume !== 1 && !this.audioCtx) {
-                this.audioCtx = new AudioContext();
-                const { audioCtx } = this;
-
-                if (audioCtx.state !== 'running') {
-                    await audioCtx.resume();
-                }
-                this.createAudiohacker();
-                return;
-            }
-
-            if (this.audioController.length) {
-                this.audioController.forEach((v) => {
-                    v.setVolume(volume);
-                });
-                return;
-            }
-        } catch (err) {
-            console.debug(err);
-        }
-    }
-
     static updatePlaybackRate() {
         const playbackRate = this.rollConfig.playbackRate;
 
@@ -684,6 +911,8 @@ export default class VideoRoll {
      * HTMLVideoElement.requestPictureInPicture()
      */
     static togglePictureInPicture(pictureInPicture: boolean) {
+        if (typeof document === 'undefined') return;
+
         if (!pictureInPicture && document.pictureInPictureElement) {
             document.exitPictureInPicture();
             return;
@@ -856,23 +1085,31 @@ export default class VideoRoll {
     }
 
     static removeStyle(target: HTMLElement) {
-        target.classList.remove("video-roll-highlight");
-        target.classList.remove("video-roll-deg-scale");
-        target.classList.remove("video-roll-focus");
+        target?.classList?.remove("video-roll-highlight");
+        target?.classList?.remove("video-roll-deg-scale");
+        target?.classList?.remove("video-roll-focus");
 
-        document.getElementById('video-roll-deg-scale')?.remove();
-        document.getElementById('video-roll-focus-style')?.remove();
+        if (typeof document !== 'undefined') {
+            document.getElementById('video-roll-deg-scale')?.remove();
+            document.getElementById('video-roll-focus-style')?.remove();
+        }
     }
 
     static stop() {
         this.videoElements.forEach((v) => {
             this.removeStyle(v);
         });
-        this.resetAudio();
 
-        if (this.rollConfig.focus.on) {
+        // tear down the audio graph as well: a closed AudioContext can never
+        // be reused, so re-enabling must build a brand new context/controller
+        this.resetAudio();
+        this.destroyAudio();
+
+        if (this.rollConfig?.focus?.on) {
             this.updateFocus(this.realVideoPlayer.player as HTMLVideoElement, { on: false } as Focus);
-            const mask = document.getElementById('video-roll-root-mask') as HTMLElement;
+            const mask = typeof document !== 'undefined'
+                ? document.getElementById('video-roll-root-mask') as HTMLElement
+                : null;
             mask?.remove();
         }
 
@@ -881,9 +1118,16 @@ export default class VideoRoll {
             this.observer = null;
         }
 
-        if (this.rollConfig.pictureInPicture) {
+        if (this.rollConfig?.pictureInPicture) {
             this.togglePictureInPicture(false);
         }
+
+        // the videos are not managed by the extension anymore, drop every
+        // data-roll marker so a restart starts from a clean state
+        this.videoElements.forEach((v) => {
+            v.classList?.remove("video-roll-deg-scale");
+            v.setAttribute?.("data-roll", "false");
+        });
 
         this.clearRealVideoPlayer();
         this.clearOriginElementPosition();
@@ -893,7 +1137,30 @@ export default class VideoRoll {
         this.videoList = [];
     }
 
-    static restart() {
+    /**
+     * re-apply the current configuration after a stop()/enable cycle
+     */
+    static restart(callback?: Function) {
+        const config = this.getRollConfig();
 
+        if (!config || config.enable === false) return this;
+
+        this.videoElements.clear();
+        this.videoList = [];
+        this.documents = [];
+
+        // rebuild everything from scratch: documents, injected styles, the
+        // video set and the audio graph (the old context was destroyed in
+        // stop(), so updateAudio() creates a new one)
+        this.updateDocuments().addStyleClass();
+        this.updateVideoElements(this.getVideoSelector(this.getHostName()));
+        this.updateVideo(config);
+
+        return this.updateAudio().then(() => {
+            if (typeof callback === 'function') {
+                this.useVideoChanged(callback);
+            }
+            return this;
+        });
     }
 }

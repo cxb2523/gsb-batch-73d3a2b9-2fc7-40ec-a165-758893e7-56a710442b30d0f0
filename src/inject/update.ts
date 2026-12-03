@@ -220,6 +220,10 @@ export function updateEnable(tabId: number, rollConfig: IRollConfig) {
             VideoRoll.stop();
             hotkeys.unbind('*');
         } else if (rollConfig.enable === true) {
+            // stop() closed the AudioContext and dropped all state, so the
+            // extension has to be rebuilt instead of reusing the old graph
+            VideoRoll.setRollConfig(rollConfig).restart();
+
             updateBadge({
                 tabId,
                 rollConfig,

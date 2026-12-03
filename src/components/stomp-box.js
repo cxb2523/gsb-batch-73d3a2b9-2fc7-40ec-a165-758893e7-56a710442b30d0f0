@@ -16,7 +16,22 @@ const StompBox = createReactClass({
   },
   toggleSwitch: function() {
     this.setState({ active: !this.state.active }, () => {
-      this.props.effect.toggleSwitch(this.state.active)
+      const active = this.state.active
+      const effect = this.props.effect
+
+      // When hosted by a Board, the Board owns the authoritative chain
+      // reconciliation: it updates the block route and rebuilds the spine
+      // in one step. Standalone usage (and the component tests) fall back
+      // to toggling the effect directly and asking for a rewire.
+      if (typeof this.props.onToggle === 'function') {
+        this.props.onToggle(effect, active)
+        return
+      }
+
+      effect.toggleSwitch(active)
+      if (typeof this.props.rewireEffects === 'function') {
+        this.props.rewireEffects()
+      }
     })
   },
   render: function() {
@@ -31,7 +46,7 @@ const StompBox = createReactClass({
     return (
       <div draggable="true" className={ this.htmlClass() }
         onDragStart={ this.dragStart } onDragOver={ this.dragOver }
-        onDrop={ this.drop }>
+        onDrop={ this.drop } onDragEnd={ this.dragEnd }>
         <div className="knobs">
           <div className="stomp-led"></div>
           { knobs }

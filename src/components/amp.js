@@ -20,7 +20,8 @@ const Amp = createReactClass({
            draggable="true"
            onDragStart={ this.dragStart }
            onDragOver={ this.dragOver }
-           onDrop={ this.drop }>
+           onDrop={ this.drop }
+           onDragEnd={ this.dragEnd }>
         <div className="amp-plate">
           <div className="knobs">
             { knobs }

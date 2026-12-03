@@ -4,7 +4,7 @@
   "description": "A browser-based guitar effect stack",
   "main": "index.js",
   "scripts": {
-    "test": "./node_modules/mocha/bin/mocha -R spec -r test/setup.js --recursive",
+    "test": "mocha -R spec -r test/setup.js --recursive",
     "build": "./node_modules/browserify/bin/cmd.js -t [ babelify --presets [ react es2015 ] ] -g uglifyify src/app.js -o js/app.js",
     "watch": "./node_modules/watchify/bin/cmd.js -t [ babelify --presets [ react es2015 ] ] src/app.js -o js/app.js -v -d",
     "serve": "./node_modules/browser-sync/bin/browser-sync.js start --server --files='js/*' --files='css/*' --files=index.html --https"

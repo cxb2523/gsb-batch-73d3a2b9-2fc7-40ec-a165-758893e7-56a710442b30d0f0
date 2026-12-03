@@ -2,6 +2,7 @@ const React = require('react')
 const createReactClass = require('create-react-class')
 const StompBox = require('./stomp-box')
 const Amp = require('./amp')
+const Chain = require("../webaudio/chain")
 
 const Board = createReactClass({
   getInitialState: function() {
@@ -22,12 +23,26 @@ const Board = createReactClass({
     }
     this.setState({ gadgets: gadgets })
   },
+  // Reconcile the single authoritative audio chain from the current gadget
+  // order and each gadget's on/off state. Called on mount, after a drag
+  // drop (reorder) and after a stomp switch toggle. The chain module is
+  // disconnect-first and idempotent, so repeated drags/toggles never stack
+  // connections and block-internal wiring is preserved.
   rewireEffects: function() {
-    const stack = [this.props.input].concat(this.state.gadgets,
-      this.props.output)
-    stack.reduce((previous, next) => {
-      return previous.disconnect().connect(next)
+    return Chain.rewireChain({
+      input: this.props.input,
+      output: this.props.output,
+      gadgets: this.state.gadgets
     })
+  },
+  // StompBox switch entry point: update the block's own route and then
+  // rebuild the board spine so ordering and switch state always describe
+  // one unique chain.
+  toggleGadget: function(gadget, active) {
+    if (gadget && typeof gadget.toggleSwitch === 'function') {
+      gadget.toggleSwitch(active)
+    }
+    return this.rewireEffects()
   },
   serialize: function() {
     return this.state.gadgets.map(gadget => {
@@ -75,7 +90,8 @@ const Board = createReactClass({
                   id={ gadget.id }
                   initialValues={ gadget.initialValues }
                   swapGadgets={ this.swapGadgets }
-                  rewireEffects={ this.rewireEffects } />
+                  rewireEffects={ this.rewireEffects }
+                  onToggle={ this.toggleGadget } />
               )
             }
           }.bind(this))

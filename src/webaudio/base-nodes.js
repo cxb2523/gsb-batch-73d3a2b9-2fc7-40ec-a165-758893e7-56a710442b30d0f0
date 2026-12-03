@@ -26,15 +26,17 @@ const Node = function(ctx, effects, on) {
   node.effects = effects
 
   node.toggleSwitch = function(on) {
+    // Disconnect first so repeated toggles (and Board reconciliations)
+    // never stack routes on the block input hub.
     node.input.disconnect()
     if (on) {
       node.input.connect(effects[0])
     } else {
       node.input.connect(node.output)
     }
-    node.on = on
+    node.on = !!on
     if (node.onToggleSwitch) {
-      node.onToggleSwitch(on)
+      node.onToggleSwitch(node.on)
     }
   }
 
@@ -116,19 +118,61 @@ const Distortion = function(ctx, options, curveFn) {
   return node
 }
 
-const Convolver = function(ctx, impulseResponseURL) {
+const Convolver = function(ctx, impulseResponseURL, options) {
+  options = options || {}
   const conv = ctx.createConvolver()
+
+  // The impulse response is decoded asynchronously. The chain topology is
+  // independent of this loading state: the convolver is a fixed internal
+  // node of its effect block from construction, and assigning `conv.buffer`
+  // when decoding finishes never rewires the board. `ready` lets callers
+  // (and tests) observe the load race deterministically.
+  let resolveReady
+  let rejectReady
+  conv.ready = new Promise(function(resolve, reject) {
+    resolveReady = resolve
+    rejectReady = reject
+  })
+  conv.buffer = null
+
+  const decodeAudio = function(arrayBuffer) {
+    ctx.decodeAudioData(arrayBuffer, function(buffer) {
+      conv.buffer = buffer
+      resolveReady(buffer)
+    }, function(error) {
+      rejectReady(error || new Error(
+        'Could not decode impulse response: ' + impulseResponseURL))
+    })
+  }
+
+  if (typeof options.loader === 'function') {
+    // Injection point for tests / alternative loaders.
+    options.loader(impulseResponseURL, {
+      onLoad: decodeAudio,
+      onError: function(error) { rejectReady(error || new Error('IR load failed')) }
+    })
+    return conv
+  }
+
   const request = new XMLHttpRequest()
 
   request.open('GET', impulseResponseURL, true)
   request.responseType = 'arraybuffer'
 
   request.onload = function() {
-    ctx.decodeAudioData(request.response, function(buffer) {
-      conv.buffer = buffer
-    })
+    if (request.status >= 200 && request.status < 300) {
+      decodeAudio(request.response)
+    } else {
+      rejectReady(new Error(
+        'Impulse response request failed (' + request.status + '): ' +
+        impulseResponseURL))
+    }
+  }
+  request.onerror = function() {
+    rejectReady(new Error('Impulse response request error: ' + impulseResponseURL))
   }
   request.send()
+
   return conv
 }
 

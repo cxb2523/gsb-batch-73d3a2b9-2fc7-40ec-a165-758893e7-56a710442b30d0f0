@@ -38,6 +38,42 @@
     };
   }
 
+  // Inclusive segment intersection: proper crossing, endpoint contact and
+  // collinear overlap all count (footprints that only touch still overlap).
+  function segmentsIntersectInclusive(a, b, c, d) {
+    const cross = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    const onSegment = (p, a, b) => Math.abs(cross(a, b, p)) <= 1e-9 &&
+      p[0] >= Math.min(a[0], b[0]) - 1e-9 && p[0] <= Math.max(a[0], b[0]) + 1e-9 &&
+      p[1] >= Math.min(a[1], b[1]) - 1e-9 && p[1] <= Math.max(a[1], b[1]) + 1e-9;
+    const d1 = cross(c, d, a), d2 = cross(c, d, b), d3 = cross(a, b, c), d4 = cross(a, b, d);
+    const straddles = (x, y) => (x > 1e-9 && y < -1e-9) || (x < -1e-9 && y > 1e-9);
+    if (straddles(d1, d2) && straddles(d3, d4)) return true;
+    return onSegment(a, c, d) || onSegment(b, c, d) || onSegment(c, a, b) || onSegment(d, a, b);
+  }
+
+  // Whether two plan polygons share area or boundary. True when any vertex of
+  // either polygon lies inside/on the other, or any edge pair intersects.
+  // Used for stair-footprint vs upper-room slab openings: a stair whose centre
+  // is outside a room but whose body clips into it still produces the hole.
+  function polygonsOverlap(a, b) {
+    if (!Array.isArray(a) || a.length < 3 || !Array.isArray(b) || b.length < 3) return false;
+    const onBoundaryOf = (p, poly) => {
+      for (let i = 0; i < poly.length; i++) {
+        if (segmentDistance(p, poly[i], poly[(i + 1) % poly.length]) <= 1e-7) return true;
+      }
+      return false;
+    };
+    for (const p of a) if (pointInPolygon(p, b) || onBoundaryOf(p, b)) return true;
+    for (const p of b) if (pointInPolygon(p, a) || onBoundaryOf(p, a)) return true;
+    for (let i = 0; i < a.length; i++) {
+      const a1 = a[i], a2 = a[(i + 1) % a.length];
+      for (let j = 0; j < b.length; j++) {
+        if (segmentsIntersectInclusive(a1, a2, b[j], b[(j + 1) % b.length])) return true;
+      }
+    }
+    return false;
+  }
+
   // An object as it stands in its current state: the state's fields override the
   // object's own. overrides maps object id → state id (else initialState, else states[0]).
   function resolveObject(object, overrides = {}) {
@@ -1000,26 +1036,56 @@
     const stairs = [];
     const stairHoles = [];
     const missingStairBottom = [];
+    // One floor attribution per stair, resolved purely from the two endpoint
+    // floor elevations. JSON field order (fromFloorId/toFloorId) never decides
+    // low vs high: swapping the two fields must not change the attribution.
+    // Step folders/tags, upper-slab holes and the stairs[] entry all consume
+    // this same record, so steps and openings can never land on contradicting
+    // floors; the missing-bottom preflight lists ids from this same loop.
+    const resolveStairFloorAttribution = stair => {
+      const fromElev = elevationOf(stair.fromFloorId);
+      const toElev = elevationOf(stair.toFloorId);
+      const fieldOrderClimbsUp = toElev >= fromElev;
+      return {
+        fromElev,
+        toElev,
+        lowFloorId: fieldOrderClimbsUp ? stair.fromFloorId : stair.toFloorId,
+        upperFloorId: fieldOrderClimbsUp ? stair.toFloorId : stair.fromFloorId,
+        lowElevation: Math.min(fromElev, toElev),
+        upperElevation: Math.max(fromElev, toElev),
+        fieldOrderClimbsUp,
+      };
+    };
+    const stairFootprintPolygon = (stair, box) => (Array.isArray(stair.points) && stair.points.length >= 3
+      ? stair.points
+      : [[box.minX, box.minZ], [box.maxX, box.minZ], [box.maxX, box.maxZ], [box.minX, box.maxZ]]);
     for (const stair of clean.stairs || []) {
       const box = stair.points?.length ? boxOf(stair.points) : null;
       if (!box) continue;
       const hasBottom = ['N', 'S', 'E', 'W'].includes(stair.bottom);
       if (!hasBottom) missingStairBottom.push(stair.id);
-      const fromElev = elevationOf(stair.fromFloorId);
-      const toElev = elevationOf(stair.toFloorId);
-      const upperFloorId = toElev >= fromElev ? stair.toFloorId : stair.fromFloorId;
-      const lowFloorId = toElev >= fromElev ? stair.fromFloorId : stair.toFloorId;
-      const stairMid = [(box.minX + box.maxX) / 2, (box.minZ + box.maxZ) / 2];
+      const attribution = resolveStairFloorAttribution(stair);
+      const { fromElev, toElev, lowFloorId, upperFloorId } = attribution;
+      // Upper-slab openings follow real footprint↔room overlap instead of the
+      // stair centre: a stair that only partly reaches an upper room (centre
+      // outside it, or the centre sitting on its boundary) still gets a hole.
+      // One hole per overlapping upper room; the per-stair room set de-dupes
+      // repeated matches so a stair crossing several rooms emits exactly one
+      // hole for each room and never a duplicate pair.
+      const footprint = stairFootprintPolygon(stair, box);
+      const holeRoomIds = [];
+      const holeRoomSeen = new Set();
       for (const room of roomsByFloor.get(upperFloorId) || []) {
-        if (pointInPolygon(stairMid, room.points)) {
-          stairHoles.push({
-            stairId: stair.id,
-            roomId: room.id,
-            floorId: upperFloorId,
-            polygonCm: stair.points.map(toUePlan),
-            boxCm: ueBox(box, elevationOf(upperFloorId) - .2, .2),
-          });
-        }
+        if (holeRoomSeen.has(room.id) || !polygonsOverlap(footprint, room.points)) continue;
+        holeRoomSeen.add(room.id);
+        holeRoomIds.push(room.id);
+        stairHoles.push({
+          stairId: stair.id,
+          roomId: room.id,
+          floorId: upperFloorId,
+          polygonCm: stair.points.map(toUePlan),
+          boxCm: ueBox(box, elevationOf(upperFloorId) - .2, .2),
+        });
       }
       const side = stairSide(stair, box, roomsByFloor, elevationOf);
       const steps = Math.max(3, Math.min(20, Math.round(Math.abs(toElev - fromElev) / .18)));
@@ -1051,8 +1117,17 @@
         id: stair.id,
         fromFloorId: stair.fromFloorId,
         toFloorId: stair.toFloorId,
+        // Resolved by elevation (not field order); consumers can cross-check
+        // step folders/tags against lowFloorId and stairHoles against
+        // upperFloorId from this single record.
+        lowFloorId,
+        upperFloorId,
+        lowElevation: attribution.lowElevation,
+        upperElevation: attribution.upperElevation,
+        fieldOrderClimbsUp: attribution.fieldOrderClimbsUp,
         bottom: stair.bottom || null,
         missingBottom: !hasBottom,
+        holeRoomIds,
         steps: stepItems,
       });
     }
@@ -1335,6 +1410,7 @@
         objects: objects.length,
         stairs: stairs.length,
         stairSteps: stairs.reduce((s, st) => s + st.steps.length, 0),
+        stairHoles: stairHoles.length,
         water: water.length,
         enemies: enemies.length,
         routes: routes.length,
@@ -2068,7 +2144,7 @@
 
 
   const api = {
-    pointInPolygon, segmentDistance, boxOf, wallRuns, doorCuts, wallSpans, stairSide, distanceField, sampleField, minInPolygon,
+    pointInPolygon, segmentDistance, boxOf, polygonsOverlap, wallRuns, doorCuts, wallSpans, stairSide, distanceField, sampleField, minInPolygon,
     OBJECT_HEIGHT, resolveObject, proximityGraph,
     expandRelativeLayout, snapAndClearGeometry, applyAiPatch, buildAiEditContext, buildUeWhiteboxSpec,
     evaluateMapMetrics, gradeBenchmarkCase,

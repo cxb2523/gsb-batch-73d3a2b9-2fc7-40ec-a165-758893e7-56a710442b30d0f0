@@ -1,8 +1,9 @@
-'use strict';
+'use strict'
 
 var EnvGen = require('../../index');
 var createGrapher = require('./grapher');
 var EventScheduler = require('./scheduler');
+var AutoGateSequencer = require('./auto-gate');
 
 var audioContext = new (window.AudioContext || window.webkitAudioContext)();
 
@@ -43,7 +44,7 @@ var egen = new EnvGen(audioContext, envGainNode.gain);
 envGainNode.connect(grapherNode);
 grapherNode.connect(vcaNode.gain); // We have to insert it 'inline' otherwise it seems to get GC'd
 
-// Hook up gate controls
+// Hook up gate controls (manual gates go straight to the envelope generator)
 var gateButtonElem = document.querySelector('#gate-button');
 gateButtonElem.addEventListener('mousedown', function(e) {
   e.preventDefault();
@@ -64,29 +65,49 @@ document.querySelector('#gate-off-button').addEventListener('click', function(e)
   egen.gateOff();
 });
 
+// ---------------------------------------------------------------------------
+// Automatic gating
+//
+// The EventScheduler provides the look-ahead tick windows; AutoGateSequencer
+// owns the interval/duty pattern and submits gate transitions to the EnvGen
+// through its coordination API. Parameter changes, mode changes and
+// start/stop all reconcile the already-scheduled (but not yet due) gate chain
+// via the EnvGen, so gate times stay monotonic and no stale automation
+// survives.
+// ---------------------------------------------------------------------------
 var scheduler = new EventScheduler(audioContext);
-var autoGateNextTime;
-var autoGateNextNumber;
-var autoGateSpacing ;
-var autoGateDuty;
+
+var autoGateSpacingElem = document.querySelector('#auto-gate-spacing');
+var autoGateDutyElem = document.querySelector('#auto-gate-duty');
+
+function initialSpacing() {
+  var v = parseFloat(autoGateSpacingElem.value);
+  return (v > 0) ? v : 2.0;
+}
+
+function initialDutyPercent() {
+  var v = parseFloat(autoGateDutyElem.value);
+  return ((v > 0) && (v < 100)) ? (0.01 * v) : 0.5;
+}
+
+var autoGate = new AutoGateSequencer({
+  audioContext: audioContext,
+  env: egen,
+  scheduler: scheduler,
+  spacing: initialSpacing(),
+  duty: initialDutyPercent(),
+});
 
 function startAutoGates() {
-  autoGateNextTime = audioContext.currentTime + 0.01; // start first tick a little in the future
-  autoGateNextNumber = 0;
-
-  scheduler.start(function(e) {
-    while (autoGateNextTime < e.end) {
-      egen.gate(true, autoGateNextTime);
-      egen.gate(false, autoGateNextTime + autoGateDuty*autoGateSpacing);
-
-      autoGateNextTime += autoGateSpacing;
-      autoGateNextNumber++;
-    }
-  });
+  // Re-anchors the pattern at audioContext.currentTime and starts the
+  // scheduler idempotently; no old cursor/count is reused.
+  autoGate.start();
 }
 
 function stopAutoGates() {
-  scheduler.stop();
+  // Stops the scheduler (clears its timer) and its stop notification revokes
+  // any buffered-but-not-due gates still in the EnvGen.
+  autoGate.stop();
 }
 
 document.querySelector('#auto-gate-enable').addEventListener('change', function(e) {
@@ -97,25 +118,21 @@ document.querySelector('#auto-gate-enable').addEventListener('change', function(
   }
 });
 
-var autoGateSpacingElem = document.querySelector('#auto-gate-spacing');
-function updateGateSpacing() {
+autoGateSpacingElem.addEventListener('input', function() {
   var v = parseFloat(autoGateSpacingElem.value);
   if (v > 0) {
-    autoGateSpacing = v;
+    // Rearrange the pending chain immediately for the new interval.
+    autoGate.setSpacing(v);
   }
-}
-updateGateSpacing();
-autoGateSpacingElem.addEventListener('input', updateGateSpacing);
+});
 
-var autoGateDutyElem = document.querySelector('#auto-gate-duty');
-function updateGateDuty() {
+autoGateDutyElem.addEventListener('input', function() {
   var v = parseFloat(autoGateDutyElem.value);
   if ((v > 0) && (v < 100)) {
-    autoGateDuty = 0.01*v;
+    // Rearrange the pending chain immediately for the new duty cycle.
+    autoGate.setDutyPercent(v);
   }
-}
-updateGateDuty();
-autoGateDutyElem.addEventListener('input', updateGateDuty);
+});
 
 // Hook up setting controls
 var SETTINGS = [
@@ -158,7 +175,11 @@ function addSetting(setting) {
 
   controlElem.value = egen[setting.name];
   controlElem.addEventListener('input', function() {
-    if (setting.options) {
+    if (setting.name === 'mode') {
+      // The EnvGen mode setter cancels/rebuilds the chain immediately; the
+      // sequencer re-anchors its cursor so future transitions match the mode.
+      autoGate.setMode(controlElem.value);
+    } else if (setting.options) {
       egen[setting.name] = controlElem.value;
     } else {
       egen[setting.name] = parseFloat(controlElem.value);

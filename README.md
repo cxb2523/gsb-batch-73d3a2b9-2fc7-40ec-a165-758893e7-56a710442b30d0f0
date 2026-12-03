@@ -91,7 +91,7 @@ Convenience method that is equivalent to `.gate(false, time)`.
 
 #### `.mode`
 
-The current mode or style of envelope being generated. Changes to this property will not take effect until after any current scheduled gate changes. Valid values are:
+The current mode or style of envelope being generated. Assigning this property while a gate chain is already scheduled takes effect **immediately** at the current `AudioContext` time: the EnvGen cancels the automation already queued on the target parameter (including gates scheduled far in the future), anchors the rebuilt chain at the envelope's current value (so the transition is continuous, with no click or jump), and rebuilds the active phase in the new mode. No automation from the previous mode survives in the live timeline. Valid values are:
 - `'AD'`: Attack-decay envelope. The envelope will attack from 0 to 1, and then immediately decay back to 0. It has no sustain, and will always complete its full attack phase even if a gate-off arrives during it. This means that it ignores gate-off changes completely, and the width of incoming gates is irrelevant. This behavior is sometimes referred to as a "trigger" style envelope, and is useful for percussive sounds.
 - `'ASR'`: Attack-sustain-release envelope, also known as an AR envelope. This envelope will attack from 0 to 1, sustain at 1 for as long as the gate is held on, and then when the gate goes off will release back to 0. If the gate goes off during the attack, it will immediately transition to the release phase. Because the sustain will always be at full 1, the `sustainLevel` setting is irrelevant for this mode.
 - `'ADSR'`: Attack-decay-sustain-release envelope. This envelope will attack from 0 to 1, and then immediately decay to the `sustainLevel` for as long as the gate is held on. When the gate goes off it will release back to 0. If the gate goes off during the attack or decay phases, it will immediately transition to the release phase.
@@ -117,3 +117,33 @@ The time constant for the release phase as it exponentially falls to 0. Must be 
 #### `.MODES`
 
 Array of valid `.mode` settings.
+
+#### Chain coordination methods
+
+The following methods support coordinators (such as the demo's auto-gate sequencer in `demo/src/auto-gate.js`) that rearrange or revoke not-yet-effective gates when parameters change or gating is stopped. They are also safe to call directly.
+
+- `.valueAtTime(time)`: returns the envelope value that the currently tracked chain would produce at `time` (defaults to `audioContext.currentTime`), evaluated from the scheduled exponential segments.
+- `.gateStateAt(time)`: returns the gate state (`true` = high/on) in effect at `time` according to the accepted gate-transition log of the current chain epoch; transitions scheduled for the future are ignored.
+- `.cancelPendingGates(time)`: cancels all `AudioParam` automation at/after `time` (default now), collapses the internal segment model to a single continuity anchor at the envelope's value at `time`, and starts a new gate-time epoch rooted at `time`. Returns `{ time, value, gateOn }`.
+- `.rebuildChainAt(time)`: cancels the chain at `time` and immediately rebuilds the phase appropriate to the current `.mode` and the gate state in effect at `time`, continuing from the current envelope value. This is what the `.mode` setter uses, and what the auto-gate sequencer calls when the interval/duty changes. Returns `{ time, value, gateOn }`.
+- `.stopGateChain(time)`: revokes every pending gate chain at `time` and schedules a smooth release from the current value back to `INITIAL_LEVEL` (0), so stopping a sequencer never leaves the envelope stuck in a sustain segment or with future gate automation. The tracked chain afterwards is a single release segment beginning at `time`.
+
+Gate times supplied to `.gate()` / `.gateOn()` / `.gateOff()` must still be monotonically increasing **within a chain epoch**; a time earlier than the last accepted gate is warned about and ignored. A cancellation/rebuild starts a fresh epoch rooted at the reconciliation time, which is what allows a new pattern or mode to take over immediately after old future gates have been revoked.
+
+### Demo auto-gate coordination
+
+The demo's automatic gating is split into three collaborating modules:
+
+- `demo/src/scheduler.js` — `EventScheduler` emits look-ahead windows (`{ begin, end, ... }`) on a 50 ms tick with a 100 ms buffer. `start(callback, onStop)` and `stop(stopCallback)` are idempotent: repeated `start()` calls never stack timer chains, `stop()` clears the pending timer and resets all per-start state, and the stop notification lets the caller clean up buffered-but-undue gates. A timer backend can be injected via `new EventScheduler(ctx, { setTimeout, clearTimeout })` for deterministic tests.
+- `demo/src/auto-gate.js` — `AutoGateSequencer` owns the interval/duty pattern and a cursor over the next on/off transition, submitting only transitions inside the scheduler window. `start()` always re-anchors at `currentTime + lead` (old counts are never reused); `setSpacing()` / `setDuty()` / `setDutyPercent()` reconcile the pending chain through `EnvGen#rebuildChainAt()`; `setMode()` assigns `EnvGen#mode` (which cancels/rebuilds immediately) and re-anchors the cursor; `stop()` goes through the scheduler's stop notification and calls `EnvGen#stopGateChain()`.
+- `demo/src/demo.js` — builds the Web Audio graph and wires the checkbox, interval/duty inputs, manual gate buttons and settings controls to the coordinator.
+
+### Testing
+
+The acceptance suite uses an injectable fake `AudioContext` / `AudioParam` (recording `setValueAtTime`, `setTargetAtTime` and `cancelScheduledValues` calls) plus a manual fake timer backend and a minimal DOM shim that loads the real `demo/src/demo.js`:
+
+```bash
+npm test
+```
+
+The tests cover the prescribed sequence (enable auto-gate, change interval/duty, switch mode, stop, restart) and verify strictly increasing submitted gate times, continuity and absence of old-mode automation after a mode switch, absence of future gate/timer residue after stop, idempotent scheduler start/stop, and rejection of regressive gates.

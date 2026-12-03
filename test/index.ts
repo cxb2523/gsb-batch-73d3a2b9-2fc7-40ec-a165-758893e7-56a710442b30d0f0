@@ -1,48 +1,43 @@
-import {
-  CustomOscillatorType,
-  customOscillatorTypes,
-  customOscillators,
-} from '../lib';
+import { CustomOscillatorType, customOscillatorTypes } from '../lib';
 import Reverb from 'soundbank-reverb';
 import QwertyHancock from 'qwerty-hancock';
+import { DemoVoiceController } from './voice';
 
-const context = new AudioContext();
-let oscillator: OscillatorNode;
+if (typeof window !== 'undefined') {
+  const context = new AudioContext();
 
-const oscillatorTypeSelect = document.createElement('select');
-oscillatorTypeSelect.id = 'oscillator-type-select';
-customOscillatorTypes.forEach((oscillatorType) => {
-  const option = document.createElement('option');
-  option.value = option.text = oscillatorType;
-  oscillatorTypeSelect.appendChild(option);
-});
-document.body.appendChild(oscillatorTypeSelect);
+  const oscillatorTypeSelect = document.createElement('select');
+  oscillatorTypeSelect.id = 'oscillator-type-select';
+  customOscillatorTypes.forEach((oscillatorType) => {
+    const option = document.createElement('option');
+    option.value = option.text = oscillatorType;
+    oscillatorTypeSelect.appendChild(option);
+  });
+  document.body.appendChild(oscillatorTypeSelect);
 
-const keyboardDiv = document.createElement('div');
-keyboardDiv.id = 'keyboard';
-document.body.appendChild(keyboardDiv);
+  const keyboardDiv = document.createElement('div');
+  keyboardDiv.id = 'keyboard';
+  document.body.appendChild(keyboardDiv);
 
-const keyboard = new QwertyHancock({
-  id: keyboardDiv.id,
-  octaves: 6,
-  startNote: 'A1',
-});
-keyboard.keyDown = (note, frequency) => {
-  const oscillatorType = oscillatorTypeSelect.value as CustomOscillatorType;
-  oscillator = customOscillators[oscillatorType](context);
-  oscillator.frequency.value = frequency;
+  const controller = new DemoVoiceController(context, undefined, Reverb);
 
-  const gain = context.createGain();
-  gain.gain.value = 0.2; // TODO: Control this with an input[type=range].
+  oscillatorTypeSelect.addEventListener('change', () => {
+    controller.setType(oscillatorTypeSelect.value as CustomOscillatorType);
+  });
 
-  const reverb = Reverb(context);
-  reverb.time = 1;
-  reverb.wet.value = 0.8;
-  reverb.dry.value = 0.6;
+  const keyboard = new QwertyHancock({
+    id: keyboardDiv.id,
+    octaves: 6,
+    startNote: 'A1',
+  });
+  keyboard.keyDown = (note, frequency) => {
+    controller.press(frequency);
+  };
+  keyboard.keyUp = () => {
+    controller.release();
+  };
 
-  oscillator.connect(gain).connect(reverb).connect(context.destination);
-  oscillator.start();
-};
-keyboard.keyUp = (note, frequency) => {
-  oscillator.stop();
-};
+  window.addEventListener('pagehide', () => {
+    controller.release();
+  });
+}

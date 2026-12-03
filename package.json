@@ -13,7 +13,9 @@
   "scripts": {
     "build": "tsc",
     "prebuild": "rimraf dist",
-    "test": "webpack serve --mode development --config ./test/webpack.config.mjs"
+    "test": "webpack serve --mode development --config ./test/webpack.config.mjs",
+    "pretest:acceptance": "rimraf dist-acceptance",
+    "test:acceptance": "tsc -p test/tsconfig.acceptance.json && node --test dist-acceptance/test/acceptance.test.js"
   },
   "dependencies": {
     "@mohayonao/wave-tables": "^0.2.0"

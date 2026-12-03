@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "outDir": "../dist-acceptance",
+    "rootDir": "..",
+    "declaration": false,
+    "module": "CommonJS",
+    "types": ["node"]
+  },
+  "include": ["../lib", "./voice.ts", "./acceptance.test.ts", "./typings.d.ts"]
+}

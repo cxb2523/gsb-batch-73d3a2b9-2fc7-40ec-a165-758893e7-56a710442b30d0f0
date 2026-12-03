@@ -42,7 +42,7 @@
 /************************************************************************/
 /******/ ([
 /* 0 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -176,13 +176,17 @@
 	    new Knobs.SequencerVolumeKnob(canvas, sequencer, i).setPos(200 + 65 * i, 550);
 	    new Knobs.SequencerNoteKnob(canvas, sequencer, i, 5).setPos(200 + 65 * i, 475);
 	    new _led2.default(canvas).setPos(200 + 65 * i, 410).setColor('red').check(function () {
-	        return sequencer._currentStep == i;
+	        return sequencer._playing && sequencer._currentStep == i;
 	    });
 	});
 
-/***/ },
+	// Expose the playback core for scripted browser verification (timing/state
+	// checks can drive the real Sequencer and inspect the canvas/LED state).
+	if (typeof window !== 'undefined') window.ToneMon = { sequencer: sequencer, canvas: canvas, Notes: _notes2.default };
+
+/***/ }),
 /* 1 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	// style-loader: Adds some css to the DOM by adding a <style> tag
 
@@ -196,8 +200,8 @@
 	if(false) {
 		// When the styles change, update the <style> tags
 		if(!content.locals) {
-			module.hot.accept("!!./../../node_modules/css-loader/index.js!./../../node_modules/sass-loader/index.js!./main.scss", function() {
-				var newContent = require("!!./../../node_modules/css-loader/index.js!./../../node_modules/sass-loader/index.js!./main.scss");
+			module.hot.accept("!!../../node_modules/css-loader/index.js!../../build/scss-loader.js!./main.scss", function() {
+				var newContent = require("!!../../node_modules/css-loader/index.js!../../build/scss-loader.js!./main.scss");
 				if(typeof newContent === 'string') newContent = [[module.id, newContent, '']];
 				update(newContent);
 			});
@@ -206,23 +210,23 @@
 		module.hot.dispose(function() { update(); });
 	}
 
-/***/ },
+/***/ }),
 /* 2 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	exports = module.exports = __webpack_require__(3)();
 	// imports
 
 
 	// module
-	exports.push([module.id, "body {\n  margin: 0 0;\n  height: 900px;\n  background-color: black;\n  -webkit-user-select: none; }\n  body canvas {\n    z-index: 5;\n    position: absolute; }\n\n#synth {\n  position: relative;\n  width: 900px;\n  height: 650px;\n  margin-left: auto;\n  margin-right: auto;\n  margin-top: 10vh;\n  display: block;\n  padding: 10px; }\n  #synth background, #synth background-img {\n    position: absolute;\n    z-index: 1;\n    width: inherit;\n    height: 640px;\n    margin: 0 7px; }\n  #synth background-img {\n    z-index: 2;\n    background-image: url(" + __webpack_require__(4) + ");\n    background-size: 100vw 900px;\n    opacity: 0.5; }\n  #synth wood-panel {\n    position: absolute;\n    z-index: 3;\n    width: 50px;\n    height: inherit;\n    background-image: url(" + __webpack_require__(5) + ");\n    background-size: 600% 200%;\n    box-shadow: 0px 0px 10px #101010;\n    border-radius: 2px; }\n    #synth wood-panel:last-of-type {\n      right: 0px; }\n    #synth wood-panel:first-of-type {\n      left: 0px; }\n", ""]);
+	exports.push([module.id, "body {\n  margin: 0 0;\n  height: 900px;\n  background-color: black;\n  -webkit-user-select: none;\n}\nbody canvas {\n  z-index: 5;\n  position: absolute;\n}\n\n#synth {\n  position: relative;\n  width: 900px;\n  height: 650px;\n  margin-left: auto;\n  margin-right: auto;\n  margin-top: 10vh;\n  display: block;\n  padding: 10px;\n}\n#synth background, #synth background-img {\n  position: absolute;\n  z-index: 1;\n  width: inherit;\n  height: 640px;\n  margin: 0 7px;\n}\n#synth background-img {\n  z-index: 2;\n  background-image: url(" + __webpack_require__(4) + ");\n  background-size: 100vw 900px;\n  opacity: 0.5;\n}\n#synth wood-panel {\n  position: absolute;\n  z-index: 3;\n  width: 50px;\n  height: inherit;\n  background-image: url(" + __webpack_require__(5) + ");\n  background-size: 600% 200%;\n  box-shadow: 0px 0px 10px #101010;\n  border-radius: 2px;\n}\n#synth wood-panel:last-of-type {\n  right: 0px;\n}\n#synth wood-panel:first-of-type {\n  left: 0px;\n}", ""]);
 
 	// exports
 
 
-/***/ },
+/***/ }),
 /* 3 */
-/***/ function(module, exports) {
+/***/ (function(module, exports) {
 
 	/*
 		MIT License http://www.opensource.org/licenses/mit-license.php
@@ -276,21 +280,21 @@
 	};
 
 
-/***/ },
+/***/ }),
 /* 4 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	module.exports = __webpack_require__.p + "src/styles/images/bg.png";
 
-/***/ },
+/***/ }),
 /* 5 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	module.exports = __webpack_require__.p + "src/styles/images/wood.jpg";
 
-/***/ },
+/***/ }),
 /* 6 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	/*
 		MIT License http://www.opensource.org/licenses/mit-license.php
@@ -305,7 +309,7 @@
 			};
 		},
 		isOldIE = memoize(function() {
-			return /msie [6-9]\b/.test(window.navigator.userAgent.toLowerCase());
+			return /msie [6-9]\b/.test(self.navigator.userAgent.toLowerCase());
 		}),
 		getHeadElement = memoize(function () {
 			return document.head || document.getElementsByTagName("head")[0];
@@ -540,14 +544,14 @@
 	}
 
 
-/***/ },
+/***/ }),
 /* 7 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	var __WEBPACK_AMD_DEFINE_RESULT__;/* WEBPACK VAR INJECTION */(function(global, module) {/**
 	 * @license
 	 * Lodash <https://lodash.com/>
-	 * Copyright JS Foundation and other contributors <https://js.foundation/>
+	 * Copyright OpenJS Foundation and other contributors <https://openjsf.org/>
 	 * Released under MIT license <https://lodash.com/license>
 	 * Based on Underscore.js 1.8.3 <http://underscorejs.org/LICENSE>
 	 * Copyright Jeremy Ashkenas, DocumentCloud and Investigative Reporters & Editors
@@ -558,14 +562,16 @@
 	  var undefined;
 
 	  /** Used as the semantic version number. */
-	  var VERSION = '4.17.3';
+	  var VERSION = '4.18.1';
 
 	  /** Used as the size to enable large array optimizations. */
 	  var LARGE_ARRAY_SIZE = 200;
 
 	  /** Error message constants. */
 	  var CORE_ERROR_TEXT = 'Unsupported core-js use. Try https://npms.io/search?q=ponyfill.',
-	      FUNC_ERROR_TEXT = 'Expected a function';
+	      FUNC_ERROR_TEXT = 'Expected a function',
+	      INVALID_TEMPL_VAR_ERROR_TEXT = 'Invalid `variable` option passed into `_.template`',
+	      INVALID_TEMPL_IMPORTS_ERROR_TEXT = 'Invalid `imports` option passed into `_.template`';
 
 	  /** Used to stand-in for `undefined` hash values. */
 	  var HASH_UNDEFINED = '__lodash_hash_undefined__';
@@ -689,7 +695,6 @@
 	  /** Used to match property names within property paths. */
 	  var reIsDeepProp = /\.|\[(?:[^[\]]*|(["'])(?:(?!\1)[^\\]|\\.)*?\1)\]/,
 	      reIsPlainProp = /^\w*$/,
-	      reLeadingDot = /^\./,
 	      rePropName = /[^.[\]]+|\[(?:(-?\d+(?:\.\d+)?)|(["'])((?:(?!\2)[^\\]|\\.)*?)\2)\]|(?=(?:\.|\[\])(?:\.|\[\]|$))/g;
 
 	  /**
@@ -699,10 +704,11 @@
 	  var reRegExpChar = /[\\^$.*+?()[\]{}|]/g,
 	      reHasRegExpChar = RegExp(reRegExpChar.source);
 
-	  /** Used to match leading and trailing whitespace. */
-	  var reTrim = /^\s+|\s+$/g,
-	      reTrimStart = /^\s+/,
-	      reTrimEnd = /\s+$/;
+	  /** Used to match leading whitespace. */
+	  var reTrimStart = /^\s+/;
+
+	  /** Used to match a single whitespace character. */
+	  var reWhitespace = /\s/;
 
 	  /** Used to match wrap detail comments. */
 	  var reWrapComment = /\{(?:\n\/\* \[wrapped with .+\] \*\/)?\n?/,
@@ -711,6 +717,18 @@
 
 	  /** Used to match words composed of alphanumeric characters. */
 	  var reAsciiWord = /[^\x00-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+/g;
+
+	  /**
+	   * Used to validate the `validate` option in `_.template` variable.
+	   *
+	   * Forbids characters which could potentially change the meaning of the function argument definition:
+	   * - "()," (modification of function parameters)
+	   * - "=" (default value)
+	   * - "[]{}" (destructuring of function parameters)
+	   * - "/" (beginning of a comment)
+	   * - whitespace
+	   */
+	  var reForbiddenIdentifierChars = /[()=,{}\[\]\/\s]/;
 
 	  /** Used to match backslashes in property paths. */
 	  var reEscapeChar = /\\(\\)?/g;
@@ -789,8 +807,8 @@
 	      reOptMod = rsModifier + '?',
 	      rsOptVar = '[' + rsVarRange + ']?',
 	      rsOptJoin = '(?:' + rsZWJ + '(?:' + [rsNonAstral, rsRegional, rsSurrPair].join('|') + ')' + rsOptVar + reOptMod + ')*',
-	      rsOrdLower = '\\d*(?:(?:1st|2nd|3rd|(?![123])\\dth)\\b)',
-	      rsOrdUpper = '\\d*(?:(?:1ST|2ND|3RD|(?![123])\\dTH)\\b)',
+	      rsOrdLower = '\\d*(?:1st|2nd|3rd|(?![123])\\dth)(?=\\b|[A-Z_])',
+	      rsOrdUpper = '\\d*(?:1ST|2ND|3RD|(?![123])\\dTH)(?=\\b|[a-z_])',
 	      rsSeq = rsOptVar + reOptMod + rsOptJoin,
 	      rsEmoji = '(?:' + [rsDingbat, rsRegional, rsSurrPair].join('|') + ')' + rsSeq,
 	      rsSymbol = '(?:' + [rsNonAstral + rsCombo + '?', rsCombo, rsRegional, rsSurrPair, rsAstral].join('|') + ')';
@@ -823,7 +841,7 @@
 	  var reHasUnicode = RegExp('[' + rsZWJ + rsAstralRange  + rsComboRange + rsVarRange + ']');
 
 	  /** Used to detect strings that need a more robust regexp to match words. */
-	  var reHasUnicodeWord = /[a-z][A-Z]|[A-Z]{2,}[a-z]|[0-9][a-zA-Z]|[a-zA-Z][0-9]|[^a-zA-Z0-9 ]/;
+	  var reHasUnicodeWord = /[a-z][A-Z]|[A-Z]{2}[a-z]|[0-9][a-zA-Z]|[a-zA-Z][0-9]|[^a-zA-Z0-9 ]/;
 
 	  /** Used to assign default `context` object properties. */
 	  var contextProps = [
@@ -983,6 +1001,14 @@
 	  /** Used to access faster Node.js helpers. */
 	  var nodeUtil = (function() {
 	    try {
+	      // Use `util.types` for Node.js 10+.
+	      var types = freeModule && freeModule.require && freeModule.require('util').types;
+
+	      if (types) {
+	        return types;
+	      }
+
+	      // Legacy `process.binding('util')` for Node.js < 10.
 	      return freeProcess && freeProcess.binding && freeProcess.binding('util');
 	    } catch (e) {}
 	  }());
@@ -996,34 +1022,6 @@
 	      nodeIsTypedArray = nodeUtil && nodeUtil.isTypedArray;
 
 	  /*--------------------------------------------------------------------------*/
-
-	  /**
-	   * Adds the key-value `pair` to `map`.
-	   *
-	   * @private
-	   * @param {Object} map The map to modify.
-	   * @param {Array} pair The key-value pair to add.
-	   * @returns {Object} Returns `map`.
-	   */
-	  function addMapEntry(map, pair) {
-	    // Don't return `map.set` because it's not chainable in IE 11.
-	    map.set(pair[0], pair[1]);
-	    return map;
-	  }
-
-	  /**
-	   * Adds `value` to `set`.
-	   *
-	   * @private
-	   * @param {Object} set The set to modify.
-	   * @param {*} value The value to add.
-	   * @returns {Object} Returns `set`.
-	   */
-	  function addSetEntry(set, value) {
-	    // Don't return `set.add` because it's not chainable in IE 11.
-	    set.add(value);
-	    return set;
-	  }
 
 	  /**
 	   * A faster alternative to `Function#apply`, this function invokes `func`
@@ -1561,6 +1559,19 @@
 	  }
 
 	  /**
+	   * The base implementation of `_.trim`.
+	   *
+	   * @private
+	   * @param {string} string The string to trim.
+	   * @returns {string} Returns the trimmed string.
+	   */
+	  function baseTrim(string) {
+	    return string
+	      ? string.slice(0, trimmedEndIndex(string) + 1).replace(reTrimStart, '')
+	      : string;
+	  }
+
+	  /**
 	   * The base implementation of `_.unary` without support for storing metadata.
 	   *
 	   * @private
@@ -1891,6 +1902,21 @@
 	    return hasUnicode(string)
 	      ? unicodeToArray(string)
 	      : asciiToArray(string);
+	  }
+
+	  /**
+	   * Used by `_.trim` and `_.trimEnd` to get the index of the last non-whitespace
+	   * character of `string`.
+	   *
+	   * @private
+	   * @param {string} string The string to inspect.
+	   * @returns {number} Returns the index of the last non-whitespace character.
+	   */
+	  function trimmedEndIndex(string) {
+	    var index = string.length;
+
+	    while (index-- && reWhitespace.test(string.charAt(index))) {}
+	    return index;
 	  }
 
 	  /**
@@ -2276,6 +2302,10 @@
 	     * By default, the template delimiters used by lodash are like those in
 	     * embedded Ruby (ERB) as well as ES2015 template strings. Change the
 	     * following template settings to use alternative delimiters.
+	     *
+	     * **Security:** See
+	     * [threat model](https://github.com/lodash/lodash/blob/main/threat-model.md)
+	     * — `_.template` is insecure and will be removed in v5.
 	     *
 	     * @static
 	     * @memberOf _
@@ -2825,7 +2855,7 @@
 	     * @name has
 	     * @memberOf SetCache
 	     * @param {*} value The value to search for.
-	     * @returns {number} Returns `true` if `value` is found, else `false`.
+	     * @returns {boolean} Returns `true` if `value` is found, else `false`.
 	     */
 	    function setCacheHas(value) {
 	      return this.__data__.has(value);
@@ -3223,7 +3253,7 @@
 	          if (!cloneableTags[tag]) {
 	            return object ? value : {};
 	          }
-	          result = initCloneByTag(value, tag, baseClone, isDeep);
+	          result = initCloneByTag(value, tag, isDeep);
 	        }
 	      }
 	      // Check for circular references and return its corresponding clone.
@@ -3233,6 +3263,16 @@
 	        return stacked;
 	      }
 	      stack.set(value, result);
+
+	      if (isSet(value)) {
+	        value.forEach(function(subValue) {
+	          result.add(baseClone(subValue, bitmask, customizer, subValue, value, stack));
+	        });
+	      } else if (isMap(value)) {
+	        value.forEach(function(subValue, key) {
+	          result.set(key, baseClone(subValue, bitmask, customizer, key, value, stack));
+	        });
+	      }
 
 	      var keysFunc = isFull
 	        ? (isFlat ? getAllKeysIn : getAllKeys)
@@ -4155,13 +4195,13 @@
 	        return;
 	      }
 	      baseFor(source, function(srcValue, key) {
+	        stack || (stack = new Stack);
 	        if (isObject(srcValue)) {
-	          stack || (stack = new Stack);
 	          baseMergeDeep(object, source, key, srcIndex, baseMerge, customizer, stack);
 	        }
 	        else {
 	          var newValue = customizer
-	            ? customizer(object[key], srcValue, (key + ''), object, source, stack)
+	            ? customizer(safeGet(object, key), srcValue, (key + ''), object, source, stack)
 	            : undefined;
 
 	          if (newValue === undefined) {
@@ -4188,8 +4228,8 @@
 	     *  counterparts.
 	     */
 	    function baseMergeDeep(object, source, key, srcIndex, mergeFunc, customizer, stack) {
-	      var objValue = object[key],
-	          srcValue = source[key],
+	      var objValue = safeGet(object, key),
+	          srcValue = safeGet(source, key),
 	          stacked = stack.get(srcValue);
 
 	      if (stacked) {
@@ -4232,7 +4272,7 @@
 	          if (isArguments(objValue)) {
 	            newValue = toPlainObject(objValue);
 	          }
-	          else if (!isObject(objValue) || (srcIndex && isFunction(objValue))) {
+	          else if (!isObject(objValue) || isFunction(objValue)) {
 	            newValue = initCloneObject(srcValue);
 	          }
 	        }
@@ -4276,8 +4316,21 @@
 	     * @returns {Array} Returns the new sorted array.
 	     */
 	    function baseOrderBy(collection, iteratees, orders) {
+	      if (iteratees.length) {
+	        iteratees = arrayMap(iteratees, function(iteratee) {
+	          if (isArray(iteratee)) {
+	            return function(value) {
+	              return baseGet(value, iteratee.length === 1 ? iteratee[0] : iteratee);
+	            };
+	          }
+	          return iteratee;
+	        });
+	      } else {
+	        iteratees = [identity];
+	      }
+
 	      var index = -1;
-	      iteratees = arrayMap(iteratees.length ? iteratees : [identity], baseUnary(getIteratee()));
+	      iteratees = arrayMap(iteratees, baseUnary(getIteratee()));
 
 	      var result = baseMap(collection, function(value, key, collection) {
 	        var criteria = arrayMap(iteratees, function(iteratee) {
@@ -4534,6 +4587,10 @@
 	        var key = toKey(path[index]),
 	            newValue = value;
 
+	        if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+	          return object;
+	        }
+
 	        if (index != lastIndex) {
 	          var objValue = nested[key];
 	          newValue = customizer ? customizer(objValue, key, nested) : undefined;
@@ -4686,11 +4743,14 @@
 	     *  into `array`.
 	     */
 	    function baseSortedIndexBy(array, value, iteratee, retHighest) {
-	      value = iteratee(value);
-
 	      var low = 0,
-	          high = array == null ? 0 : array.length,
-	          valIsNaN = value !== value,
+	          high = array == null ? 0 : array.length;
+	      if (high === 0) {
+	        return 0;
+	      }
+
+	      value = iteratee(value);
+	      var valIsNaN = value !== value,
 	          valIsNull = value === null,
 	          valIsSymbol = isSymbol(value),
 	          valIsUndefined = value === undefined;
@@ -4865,8 +4925,34 @@
 	     */
 	    function baseUnset(object, path) {
 	      path = castPath(path, object);
-	      object = parent(object, path);
-	      return object == null || delete object[toKey(last(path))];
+
+	      // Prevent prototype pollution:
+	      // https://github.com/lodash/lodash/security/advisories/GHSA-xxjr-mmjv-4gpg
+	      // https://github.com/lodash/lodash/security/advisories/GHSA-f23m-r3pf-42rh
+	      var index = -1,
+	          length = path.length;
+
+	      if (!length) {
+	        return true;
+	      }
+
+	      while (++index < length) {
+	        var key = toKey(path[index]);
+
+	        // Always block "__proto__" anywhere in the path if it's not expected
+	        if (key === '__proto__' && !hasOwnProperty.call(object, '__proto__')) {
+	          return false;
+	        }
+
+	        // Block constructor/prototype as non-terminal traversal keys to prevent
+	        // escaping the object graph into built-in constructors and prototypes.
+	        if ((key === 'constructor' || key === 'prototype') && index < length - 1) {
+	          return false;
+	        }
+	      }
+
+	      var obj = parent(object, path);
+	      return obj == null || delete obj[toKey(last(path))];
 	    }
 
 	    /**
@@ -5098,20 +5184,6 @@
 	    }
 
 	    /**
-	     * Creates a clone of `map`.
-	     *
-	     * @private
-	     * @param {Object} map The map to clone.
-	     * @param {Function} cloneFunc The function to clone values.
-	     * @param {boolean} [isDeep] Specify a deep clone.
-	     * @returns {Object} Returns the cloned map.
-	     */
-	    function cloneMap(map, isDeep, cloneFunc) {
-	      var array = isDeep ? cloneFunc(mapToArray(map), CLONE_DEEP_FLAG) : mapToArray(map);
-	      return arrayReduce(array, addMapEntry, new map.constructor);
-	    }
-
-	    /**
 	     * Creates a clone of `regexp`.
 	     *
 	     * @private
@@ -5122,20 +5194,6 @@
 	      var result = new regexp.constructor(regexp.source, reFlags.exec(regexp));
 	      result.lastIndex = regexp.lastIndex;
 	      return result;
-	    }
-
-	    /**
-	     * Creates a clone of `set`.
-	     *
-	     * @private
-	     * @param {Object} set The set to clone.
-	     * @param {Function} cloneFunc The function to clone values.
-	     * @param {boolean} [isDeep] Specify a deep clone.
-	     * @returns {Object} Returns the cloned set.
-	     */
-	    function cloneSet(set, isDeep, cloneFunc) {
-	      var array = isDeep ? cloneFunc(setToArray(set), CLONE_DEEP_FLAG) : setToArray(set);
-	      return arrayReduce(array, addSetEntry, new set.constructor);
 	    }
 
 	    /**
@@ -6001,7 +6059,7 @@
 	      return function(number, precision) {
 	        number = toNumber(number);
 	        precision = precision == null ? 0 : nativeMin(toInteger(precision), 292);
-	        if (precision) {
+	        if (precision && nativeIsFinite(number)) {
 	          // Shift with exponential notation to avoid floating-point issues.
 	          // See [MDN](https://mdn.io/round#Examples) for more details.
 	          var pair = (toString(number) + 'e').split('e'),
@@ -6178,8 +6236,8 @@
 	     * @param {string} key The key of the property to inspect.
 	     * @returns {*} Returns the uncloned value or `undefined` to defer cloning to `_.cloneDeep`.
 	     */
-	    function customOmitClone(value, key) {
-	      return (key !== undefined && isPlainObject(value)) ? undefined : value;
+	    function customOmitClone(value) {
+	      return isPlainObject(value) ? undefined : value;
 	    }
 
 	    /**
@@ -6203,10 +6261,11 @@
 	      if (arrLength != othLength && !(isPartial && othLength > arrLength)) {
 	        return false;
 	      }
-	      // Assume cyclic values are equal.
-	      var stacked = stack.get(array);
-	      if (stacked && stack.get(other)) {
-	        return stacked == other;
+	      // Check that cyclic values are equal.
+	      var arrStacked = stack.get(array);
+	      var othStacked = stack.get(other);
+	      if (arrStacked && othStacked) {
+	        return arrStacked == other && othStacked == array;
 	      }
 	      var index = -1,
 	          result = true,
@@ -6368,10 +6427,11 @@
 	          return false;
 	        }
 	      }
-	      // Assume cyclic values are equal.
-	      var stacked = stack.get(object);
-	      if (stacked && stack.get(other)) {
-	        return stacked == other;
+	      // Check that cyclic values are equal.
+	      var objStacked = stack.get(object);
+	      var othStacked = stack.get(other);
+	      if (objStacked && othStacked) {
+	        return objStacked == other && othStacked == object;
 	      }
 	      var result = true;
 	      stack.set(object, other);
@@ -6732,7 +6792,7 @@
 	     */
 	    function initCloneArray(array) {
 	      var length = array.length,
-	          result = array.constructor(length);
+	          result = new array.constructor(length);
 
 	      // Add properties assigned by `RegExp#exec`.
 	      if (length && typeof array[0] == 'string' && hasOwnProperty.call(array, 'index')) {
@@ -6759,16 +6819,15 @@
 	     * Initializes an object clone based on its `toStringTag`.
 	     *
 	     * **Note:** This function only supports cloning values with tags of
-	     * `Boolean`, `Date`, `Error`, `Number`, `RegExp`, or `String`.
+	     * `Boolean`, `Date`, `Error`, `Map`, `Number`, `RegExp`, `Set`, or `String`.
 	     *
 	     * @private
 	     * @param {Object} object The object to clone.
 	     * @param {string} tag The `toStringTag` of the object to clone.
-	     * @param {Function} cloneFunc The function to clone values.
 	     * @param {boolean} [isDeep] Specify a deep clone.
 	     * @returns {Object} Returns the initialized clone.
 	     */
-	    function initCloneByTag(object, tag, cloneFunc, isDeep) {
+	    function initCloneByTag(object, tag, isDeep) {
 	      var Ctor = object.constructor;
 	      switch (tag) {
 	        case arrayBufferTag:
@@ -6787,7 +6846,7 @@
 	          return cloneTypedArray(object, isDeep);
 
 	        case mapTag:
-	          return cloneMap(object, isDeep, cloneFunc);
+	          return new Ctor;
 
 	        case numberTag:
 	        case stringTag:
@@ -6797,7 +6856,7 @@
 	          return cloneRegExp(object);
 
 	        case setTag:
-	          return cloneSet(object, isDeep, cloneFunc);
+	          return new Ctor;
 
 	        case symbolTag:
 	          return cloneSymbol(object);
@@ -6844,10 +6903,13 @@
 	     * @returns {boolean} Returns `true` if `value` is a valid index, else `false`.
 	     */
 	    function isIndex(value, length) {
+	      var type = typeof value;
 	      length = length == null ? MAX_SAFE_INTEGER : length;
+
 	      return !!length &&
-	        (typeof value == 'number' || reIsUint.test(value)) &&
-	        (value > -1 && value % 1 == 0 && value < length);
+	        (type == 'number' ||
+	          (type != 'symbol' && reIsUint.test(value))) &&
+	            (value > -1 && value % 1 == 0 && value < length);
 	    }
 
 	    /**
@@ -7182,6 +7244,26 @@
 	    }
 
 	    /**
+	     * Gets the value at `key`, unless `key` is "__proto__" or "constructor".
+	     *
+	     * @private
+	     * @param {Object} object The object to query.
+	     * @param {string} key The key of the property to get.
+	     * @returns {*} Returns the property value.
+	     */
+	    function safeGet(object, key) {
+	      if (key === 'constructor' && typeof object[key] === 'function') {
+	        return;
+	      }
+
+	      if (key == '__proto__') {
+	        return;
+	      }
+
+	      return object[key];
+	    }
+
+	    /**
 	     * Sets metadata for `func`.
 	     *
 	     * **Note:** If this function becomes hot, i.e. is invoked a lot in a short
@@ -7297,11 +7379,11 @@
 	     */
 	    var stringToPath = memoizeCapped(function(string) {
 	      var result = [];
-	      if (reLeadingDot.test(string)) {
+	      if (string.charCodeAt(0) === 46 /* . */) {
 	        result.push('');
 	      }
-	      string.replace(rePropName, function(match, number, quote, string) {
-	        result.push(quote ? string.replace(reEscapeChar, '$1') : (number || match));
+	      string.replace(rePropName, function(match, number, quote, subString) {
+	        result.push(quote ? subString.replace(reEscapeChar, '$1') : (number || match));
 	      });
 	      return result;
 	    });
@@ -7421,7 +7503,7 @@
 
 	    /**
 	     * Creates an array with all falsey values removed. The values `false`, `null`,
-	     * `0`, `""`, `undefined`, and `NaN` are falsey.
+	     * `0`, `-0`, `0n`, `""`, `undefined`, and `NaN` are falsy.
 	     *
 	     * @static
 	     * @memberOf _
@@ -7960,7 +8042,7 @@
 
 	      while (++index < length) {
 	        var pair = pairs[index];
-	        result[pair[0]] = pair[1];
+	        baseAssignValue(result, pair[0], pair[1]);
 	      }
 	      return result;
 	    }
@@ -9730,6 +9812,10 @@
 	     * // The `_.property` iteratee shorthand.
 	     * _.filter(users, 'active');
 	     * // => objects for ['barney']
+	     *
+	     * // Combining several predicates using `_.overEvery` or `_.overSome`.
+	     * _.filter(users, _.overSome([{ 'age': 36 }, ['age', 40]]));
+	     * // => objects for ['fred', 'barney']
 	     */
 	    function filter(collection, predicate) {
 	      var func = isArray(collection) ? arrayFilter : baseFilter;
@@ -10479,15 +10565,15 @@
 	     * var users = [
 	     *   { 'user': 'fred',   'age': 48 },
 	     *   { 'user': 'barney', 'age': 36 },
-	     *   { 'user': 'fred',   'age': 40 },
+	     *   { 'user': 'fred',   'age': 30 },
 	     *   { 'user': 'barney', 'age': 34 }
 	     * ];
 	     *
 	     * _.sortBy(users, [function(o) { return o.user; }]);
-	     * // => objects for [['barney', 36], ['barney', 34], ['fred', 48], ['fred', 40]]
+	     * // => objects for [['barney', 36], ['barney', 34], ['fred', 48], ['fred', 30]]
 	     *
 	     * _.sortBy(users, ['user', 'age']);
-	     * // => objects for [['barney', 34], ['barney', 36], ['fred', 40], ['fred', 48]]
+	     * // => objects for [['barney', 34], ['barney', 36], ['fred', 30], ['fred', 48]]
 	     */
 	    var sortBy = baseRest(function(collection, iteratees) {
 	      if (collection == null) {
@@ -10909,9 +10995,11 @@
 	      function remainingWait(time) {
 	        var timeSinceLastCall = time - lastCallTime,
 	            timeSinceLastInvoke = time - lastInvokeTime,
-	            result = wait - timeSinceLastCall;
+	            timeWaiting = wait - timeSinceLastCall;
 
-	        return maxing ? nativeMin(result, maxWait - timeSinceLastInvoke) : result;
+	        return maxing
+	          ? nativeMin(timeWaiting, maxWait - timeSinceLastInvoke)
+	          : timeWaiting;
 	      }
 
 	      function shouldInvoke(time) {
@@ -10972,6 +11060,7 @@
 	          }
 	          if (maxing) {
 	            // Handle invocations in a tight loop.
+	            clearTimeout(timerId);
 	            timerId = setTimeout(timerExpired, wait);
 	            return invokeFunc(lastCallTime);
 	          }
@@ -13028,7 +13117,7 @@
 	      if (typeof value != 'string') {
 	        return value === 0 ? value : +value;
 	      }
-	      value = value.replace(reTrim, '');
+	      value = baseTrim(value);
 	      var isBinary = reIsBinary.test(value);
 	      return (isBinary || reIsOctal.test(value))
 	        ? freeParseInt(value.slice(2), isBinary ? 2 : 8)
@@ -13343,9 +13432,35 @@
 	     * _.defaults({ 'a': 1 }, { 'b': 2 }, { 'a': 3 });
 	     * // => { 'a': 1, 'b': 2 }
 	     */
-	    var defaults = baseRest(function(args) {
-	      args.push(undefined, customDefaultsAssignIn);
-	      return apply(assignInWith, undefined, args);
+	    var defaults = baseRest(function(object, sources) {
+	      object = Object(object);
+
+	      var index = -1;
+	      var length = sources.length;
+	      var guard = length > 2 ? sources[2] : undefined;
+
+	      if (guard && isIterateeCall(sources[0], sources[1], guard)) {
+	        length = 1;
+	      }
+
+	      while (++index < length) {
+	        var source = sources[index];
+	        var props = keysIn(source);
+	        var propsIndex = -1;
+	        var propsLength = props.length;
+
+	        while (++propsIndex < propsLength) {
+	          var key = props[propsIndex];
+	          var value = object[key];
+
+	          if (value === undefined ||
+	              (eq(value, objectProto[key]) && !hasOwnProperty.call(object, key))) {
+	            object[key] = source[key];
+	          }
+	        }
+	      }
+
+	      return object;
 	    });
 
 	    /**
@@ -13742,6 +13857,11 @@
 	     * // => { '1': 'c', '2': 'b' }
 	     */
 	    var invert = createInverter(function(result, value, key) {
+	      if (value != null &&
+	          typeof value.toString != 'function') {
+	        value = nativeObjectToString.call(value);
+	      }
+
 	      result[value] = key;
 	    }, constant(identity));
 
@@ -13772,6 +13892,11 @@
 	     * // => { 'group1': ['a', 'c'], 'group2': ['b'] }
 	     */
 	    var invertBy = createInverter(function(result, value, key) {
+	      if (value != null &&
+	          typeof value.toString != 'function') {
+	        value = nativeObjectToString.call(value);
+	      }
+
 	      if (hasOwnProperty.call(result, value)) {
 	        result[value].push(key);
 	      } else {
@@ -14577,6 +14702,8 @@
 	     * **Note:** JavaScript follows the IEEE-754 standard for resolving
 	     * floating-point values which can produce unexpected results.
 	     *
+	     * **Note:** If `lower` is greater than `upper`, the values are swapped.
+	     *
 	     * @static
 	     * @memberOf _
 	     * @since 0.7.0
@@ -14590,8 +14717,15 @@
 	     * _.random(0, 5);
 	     * // => an integer between 0 and 5
 	     *
+	     * // when lower is greater than upper the values are swapped
+	     * _.random(5, 0);
+	     * // => an integer between 0 and 5
+	     *
 	     * _.random(5);
 	     * // => also an integer between 0 and 5
+	     *
+	     * _.random(-5);
+	     * // => an integer between -5 and 0
 	     *
 	     * _.random(5, true);
 	     * // => a floating-point number between 0 and 5
@@ -15194,6 +15328,10 @@
 	     * properties may be accessed as free variables in the template. If a setting
 	     * object is given, it takes precedence over `_.templateSettings` values.
 	     *
+	     * **Security:** `_.template` is insecure and should not be used. It will be
+	     * removed in Lodash v5. Avoid untrusted input. See
+	     * [threat model](https://github.com/lodash/lodash/blob/main/threat-model.md).
+	     *
 	     * **Note:** In the development build `_.template` utilizes
 	     * [sourceURLs](http://www.html5rocks.com/en/tutorials/developertools/sourcemaps/#toc-sourceurl)
 	     * for easier debugging.
@@ -15301,11 +15439,17 @@
 	        options = undefined;
 	      }
 	      string = toString(string);
-	      options = assignInWith({}, options, settings, customDefaultsAssignIn);
+	      options = assignWith({}, options, settings, customDefaultsAssignIn);
 
-	      var imports = assignInWith({}, options.imports, settings.imports, customDefaultsAssignIn),
+	      var imports = assignWith({}, options.imports, settings.imports, customDefaultsAssignIn),
 	          importsKeys = keys(imports),
 	          importsValues = baseValues(imports, importsKeys);
+
+	      arrayEach(importsKeys, function(key) {
+	        if (reForbiddenIdentifierChars.test(key)) {
+	          throw new Error(INVALID_TEMPL_IMPORTS_ERROR_TEXT);
+	        }
+	      });
 
 	      var isEscaping,
 	          isEvaluating,
@@ -15322,9 +15466,12 @@
 	      , 'g');
 
 	      // Use a sourceURL for easier debugging.
+	      // The sourceURL gets injected into the source that's eval-ed, so be careful
+	      // to normalize all kinds of whitespace, so e.g. newlines (and unicode versions of it) can't sneak in
+	      // and escape the comment, thus injecting code that gets evaled.
 	      var sourceURL = '//# sourceURL=' +
-	        ('sourceURL' in options
-	          ? options.sourceURL
+	        (hasOwnProperty.call(options, 'sourceURL')
+	          ? (options.sourceURL + '').replace(/\s/g, ' ')
 	          : ('lodash.templateSources[' + (++templateCounter) + ']')
 	        ) + '\n';
 
@@ -15357,10 +15504,16 @@
 
 	      // If `variable` is not specified wrap a with-statement around the generated
 	      // code to add the data object to the top of the scope chain.
-	      var variable = options.variable;
+	      var variable = hasOwnProperty.call(options, 'variable') && options.variable;
 	      if (!variable) {
 	        source = 'with (obj) {\n' + source + '\n}\n';
 	      }
+	      // Throw an error if a forbidden character was found in `variable`, to prevent
+	      // potential command injection attacks.
+	      else if (reForbiddenIdentifierChars.test(variable)) {
+	        throw new Error(INVALID_TEMPL_VAR_ERROR_TEXT);
+	      }
+
 	      // Cleanup code by stripping empty strings.
 	      source = (isEvaluating ? source.replace(reEmptyStringLeading, '') : source)
 	        .replace(reEmptyStringMiddle, '$1')
@@ -15474,7 +15627,7 @@
 	    function trim(string, chars, guard) {
 	      string = toString(string);
 	      if (string && (guard || chars === undefined)) {
-	        return string.replace(reTrim, '');
+	        return baseTrim(string);
 	      }
 	      if (!string || !(chars = baseToString(chars))) {
 	        return string;
@@ -15509,7 +15662,7 @@
 	    function trimEnd(string, chars, guard) {
 	      string = toString(string);
 	      if (string && (guard || chars === undefined)) {
-	        return string.replace(reTrimEnd, '');
+	        return string.slice(0, trimmedEndIndex(string) + 1);
 	      }
 	      if (!string || !(chars = baseToString(chars))) {
 	        return string;
@@ -16063,6 +16216,9 @@
 	     * values against any array or object value, respectively. See `_.isEqual`
 	     * for a list of supported value comparisons.
 	     *
+	     * **Note:** Multiple values can be checked by combining several matchers
+	     * using `_.overSome`
+	     *
 	     * @static
 	     * @memberOf _
 	     * @since 3.0.0
@@ -16078,6 +16234,10 @@
 	     *
 	     * _.filter(objects, _.matches({ 'a': 4, 'c': 6 }));
 	     * // => [{ 'a': 4, 'b': 5, 'c': 6 }]
+	     *
+	     * // Checking for several possible values
+	     * _.filter(objects, _.overSome([_.matches({ 'a': 1 }), _.matches({ 'a': 4 })]));
+	     * // => [{ 'a': 1, 'b': 2, 'c': 3 }, { 'a': 4, 'b': 5, 'c': 6 }]
 	     */
 	    function matches(source) {
 	      return baseMatches(baseClone(source, CLONE_DEEP_FLAG));
@@ -16091,6 +16251,9 @@
 	     * **Note:** Partial comparisons will match empty array and empty object
 	     * `srcValue` values against any array or object value, respectively. See
 	     * `_.isEqual` for a list of supported value comparisons.
+	     *
+	     * **Note:** Multiple values can be checked by combining several matchers
+	     * using `_.overSome`
 	     *
 	     * @static
 	     * @memberOf _
@@ -16108,6 +16271,10 @@
 	     *
 	     * _.find(objects, _.matchesProperty('a', 4));
 	     * // => { 'a': 4, 'b': 5, 'c': 6 }
+	     *
+	     * // Checking for several possible values
+	     * _.filter(objects, _.overSome([_.matchesProperty('a', 1), _.matchesProperty('a', 4)]));
+	     * // => [{ 'a': 1, 'b': 2, 'c': 3 }, { 'a': 4, 'b': 5, 'c': 6 }]
 	     */
 	    function matchesProperty(path, srcValue) {
 	      return baseMatchesProperty(path, baseClone(srcValue, CLONE_DEEP_FLAG));
@@ -16331,6 +16498,10 @@
 	     * Creates a function that checks if **all** of the `predicates` return
 	     * truthy when invoked with the arguments it receives.
 	     *
+	     * Following shorthands are possible for providing predicates.
+	     * Pass an `Object` and it will be used as an parameter for `_.matches` to create the predicate.
+	     * Pass an `Array` of parameters for `_.matchesProperty` and the predicate will be created using them.
+	     *
 	     * @static
 	     * @memberOf _
 	     * @since 4.0.0
@@ -16357,6 +16528,10 @@
 	     * Creates a function that checks if **any** of the `predicates` return
 	     * truthy when invoked with the arguments it receives.
 	     *
+	     * Following shorthands are possible for providing predicates.
+	     * Pass an `Object` and it will be used as an parameter for `_.matches` to create the predicate.
+	     * Pass an `Array` of parameters for `_.matchesProperty` and the predicate will be created using them.
+	     *
 	     * @static
 	     * @memberOf _
 	     * @since 4.0.0
@@ -16376,6 +16551,9 @@
 	     *
 	     * func(NaN);
 	     * // => false
+	     *
+	     * var matchesFunc = _.overSome([{ 'a': 1 }, { 'a': 2 }])
+	     * var matchesPropertyFunc = _.overSome([['a', 1], ['a', 2]])
 	     */
 	    var overSome = createOver(arraySome);
 
@@ -17562,10 +17740,11 @@
 	    baseForOwn(LazyWrapper.prototype, function(func, methodName) {
 	      var lodashFunc = lodash[methodName];
 	      if (lodashFunc) {
-	        var key = (lodashFunc.name + ''),
-	            names = realNames[key] || (realNames[key] = []);
-
-	        names.push({ 'name': methodName, 'func': lodashFunc });
+	        var key = lodashFunc.name + '';
+	        if (!hasOwnProperty.call(realNames, key)) {
+	          realNames[key] = [];
+	        }
+	        realNames[key].push({ 'name': methodName, 'func': lodashFunc });
 	      }
 	    });
 
@@ -17631,9 +17810,9 @@
 
 	/* WEBPACK VAR INJECTION */}.call(exports, (function() { return this; }()), __webpack_require__(8)(module)))
 
-/***/ },
+/***/ }),
 /* 8 */
-/***/ function(module, exports) {
+/***/ (function(module, exports) {
 
 	module.exports = function(module) {
 		if(!module.webpackPolyfill) {
@@ -17647,9 +17826,9 @@
 	}
 
 
-/***/ },
+/***/ }),
 /* 9 */
-/***/ function(module, exports) {
+/***/ (function(module, exports) {
 
 	'use strict';
 
@@ -17682,9 +17861,9 @@
 	    this.closePath();
 	};
 
-/***/ },
+/***/ }),
 /* 10 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -17731,9 +17910,9 @@
 	exports.SequencerNoteKnob = _seqnote2.default;
 	exports.SequencerVolumeKnob = _seqvolume2.default;
 
-/***/ },
+/***/ }),
 /* 11 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -17774,9 +17953,9 @@
 
 	exports.default = AttackKnob;
 
-/***/ },
+/***/ }),
 /* 12 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18127,9 +18306,9 @@
 
 	exports.default = Knob;
 
-/***/ },
+/***/ }),
 /* 13 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18205,9 +18384,9 @@
 
 	exports.default = UIObj;
 
-/***/ },
+/***/ }),
 /* 14 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18251,9 +18430,9 @@
 
 	exports.default = Tool;
 
-/***/ },
+/***/ }),
 /* 15 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18383,9 +18562,9 @@
 
 	exports.default = Label;
 
-/***/ },
+/***/ }),
 /* 16 */
-/***/ function(module, exports) {
+/***/ (function(module, exports) {
 
 	"use strict";
 
@@ -18440,9 +18619,9 @@
 
 	exports.default = Calc;
 
-/***/ },
+/***/ }),
 /* 17 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18483,9 +18662,9 @@
 
 	exports.default = ReleaseKnob;
 
-/***/ },
+/***/ }),
 /* 18 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18543,9 +18722,9 @@
 
 	exports.default = ShapeKnob;
 
-/***/ },
+/***/ }),
 /* 19 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18615,9 +18794,9 @@
 
 	exports.default = OctaveKnob;
 
-/***/ },
+/***/ }),
 /* 20 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18658,9 +18837,9 @@
 
 	exports.default = DetuneKnob;
 
-/***/ },
+/***/ }),
 /* 21 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18744,9 +18923,9 @@
 
 	exports.default = SequencerNoteKnob;
 
-/***/ },
+/***/ }),
 /* 22 */
-/***/ function(module, exports) {
+/***/ (function(module, exports) {
 
 	'use strict';
 
@@ -18861,9 +19040,9 @@
 
 	Notes.all;
 
-/***/ },
+/***/ }),
 /* 23 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -18914,9 +19093,9 @@
 
 	exports.default = SequencerVolumeKnob;
 
-/***/ },
+/***/ }),
 /* 24 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19038,9 +19217,9 @@
 
 	exports.default = Canvas;
 
-/***/ },
+/***/ }),
 /* 25 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19135,7 +19314,7 @@
 	                    this.osc.frequency.setTargetAtTime(note.freq, this.ctx.currentTime, this.freqEnvelopeTc);
 	                    break;
 	                default:
-	                    this.osc.frequency.setValueAtTime(note.freq, 0);
+	                    this.osc.frequency.setValueAtTime(note.freq, this.ctx.currentTime);
 	            }
 
 	            return this;
@@ -19143,27 +19322,55 @@
 
 	        // Control
 
+	        // Trigger (or retrigger) the envelope for a note event. Unlike a
+	        // held-key note, every sequencer step is a fresh event: even when the
+	        // previous step is still ringing (`_playing` is true) the attack must be
+	        // restarted and the step's own volume applied, otherwise repeated pitches
+	        // or notes following a rest keep the stale envelope/level.
+
 	    }, {
 	        key: 'play',
 	        value: function play() {
-	            if (this._playing) return;
 	            this._playing = true;
 
-	            // Attack
-	            this.vca.gain.cancelScheduledValues(this.ctx.currentTime - 1);
-	            this.vca.gain.linearRampToValueAtTime(this._enabled * 0.0005, this.ctx.currentTime);
-	            this.vca.gain.linearRampToValueAtTime(this._enabled * this._volume * 0.5, this.ctx.currentTime + 0.03 + this._attack);
+	            var now = this.ctx.currentTime;
+	            var gain = this.vca.gain;
+
+	            // Cancel any in-flight automation and re-anchor at the near-zero
+	            // attack floor. We schedule explicit values instead of reading
+	            // `gain.value`, which reports the last set value rather than the
+	            // interpolated level of a running ramp.
+	            gain.cancelScheduledValues(now);
+	            gain.setValueAtTime(this._enabled * 0.0005, now);
+	            gain.linearRampToValueAtTime(this._enabled * this._volume * 0.5, this.ctx.currentTime + 0.03 + this._attack);
+
+	            return this;
 	        }
+
+	        // Begin the release tail. The ramp starts from the level currently
+	        // sounding (cancelAndHoldAtTime computes the interpolated value when
+	        // available) so stop() actually lets the voice fade out instead of
+	        // jumping to zero / ramping upward from a stale `gain.value`.
+
 	    }, {
 	        key: 'stop',
 	        value: function stop() {
 	            if (!this._playing) return;
 	            this._playing = false;
 
-	            // Release
-	            this.vca.gain.cancelScheduledValues(this.ctx.currentTime - 1);
-	            this.vca.gain.setValueAtTime(this._enabled * this.vca.gain.value, this.ctx.currentTime);
-	            this.vca.gain.linearRampToValueAtTime(this._enabled * 0.0005, this.ctx.currentTime + 0.03 + this._release);
+	            var now = this.ctx.currentTime;
+	            var gain = this.vca.gain;
+	            var releaseEnd = now + 0.03 + this._release;
+
+	            if (typeof gain.cancelAndHoldAtTime === 'function') {
+	                gain.cancelAndHoldAtTime(now);
+	            } else {
+	                gain.cancelScheduledValues(now);
+	                gain.setValueAtTime(this._enabled * this._volume * 0.5, now);
+	            }
+	            gain.linearRampToValueAtTime(this._enabled * 0.0005, releaseEnd);
+
+	            return this;
 	        }
 	    }, {
 	        key: 'enable',
@@ -19209,12 +19416,13 @@
 	            this._transpose = _.clamp(this._transpose - 1, -11, 12);
 	        }
 
-	        // Volume
+	        // Volume. Ignore non-finite values (e.g. an uninitialised step volume)
+	        // so an envelope target can never become NaN.
 
 	    }, {
 	        key: 'setVolume',
 	        value: function setVolume(volume) {
-	            this._volume = volume;
+	            if (typeof volume === 'number' && isFinite(volume)) this._volume = volume;
 	            return this;
 	        }
 
@@ -19247,9 +19455,9 @@
 
 	exports.default = Voice;
 
-/***/ },
+/***/ }),
 /* 26 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19277,9 +19485,9 @@
 
 	exports.default = AudioObj;
 
-/***/ },
+/***/ }),
 /* 27 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19369,9 +19577,9 @@
 
 	exports.default = Oscilloscope;
 
-/***/ },
+/***/ }),
 /* 28 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19389,6 +19597,24 @@
 
 	function _classCallCheck(instance, Constructor) { if (!(instance instanceof Constructor)) { throw new TypeError("Cannot call a class as a function"); } }
 
+	/*
+	 * Sequencer
+	 *
+	 * Single source of truth for playback state. Start/stop, tempo changes and
+	 * step advancement all flow through the same `_currentStep` / `_playing` /
+	 * `_lastNote` fields so the LED, the scheduled voices and the sequence data
+	 * can never drift apart.
+	 *
+	 * State semantics
+	 * ---------------
+	 * `_currentStep` is ALWAYS the step that was last dispatched to the voices
+	 * (and therefore the step the red LED should show). It is kept in the range
+	 * [0, _length - 1] and wraps back to 0 after the last step.
+	 *
+	 * `_lastNote` (kept in sync with the legacy `_prevNote` field) is the note
+	 * record of the step currently/last dispatched, or `null` when that step is
+	 * a rest or after stop has reset the playback state.
+	 */
 	var Sequencer = function () {
 	    function Sequencer() {
 	        _classCallCheck(this, Sequencer);
@@ -19396,10 +19622,16 @@
 	        // Voice array
 	        this._voices = [];
 	        this._seq = [];
-	        this._currentStep = 0;
 	        this._currentSequenceNum = 0;
 	        this._length = 8;
 	        this._bpm = 120;
+
+	        // Shared playback state
+	        this._playing = false;
+	        this._interval = null; // pending scheduler timer (setTimeout handle)
+	        this._currentStep = 0; // step actually dispatched / lit by the LED
+	        this._lastNote = null; // note record of the last dispatched step
+	        this._prevNote = null; // legacy alias of `_lastNote`
 	    }
 
 	    // Connect a voice
@@ -19412,81 +19644,186 @@
 	            return this;
 	        }
 
-	        // Set bpm
+	        // Set bpm. Tempo is only a rhythm parameter: it never resets the current
+	        // step, never touches the previous-note record and never interrupts a
+	        // sounding voice. The scheduler picks the new duration up when it arms
+	        // the next step.
 
 	    }, {
 	        key: 'setBPM',
 	        value: function setBPM(bpm) {
-	            var _this = this;
-
 	            this._bpm = bpm;
-	            clearInterval(this._interval);
-	            this._interval = setInterval(function () {
-	                return _this._advanceSeq();
-	            }, 60 * 1000 / this._bpm);
 	            return this;
 	        }
 
-	        // Set sequencer length
+	        // Set sequencer length. Step wrapping always uses `_length`.
 
 	    }, {
 	        key: 'setLength',
 	        value: function setLength(len) {
 	            this._length = len;
+	            // Keep the active pointer inside the new range.
+	            if (this._currentStep >= this._length) this._currentStep = 0;
 	            return this;
 	        }
 
-	        // Start sequencer
+	        // Duration of one step in milliseconds. Guard against non-positive tempo.
+
+	    }, {
+	        key: '_stepDurationMs',
+	        value: function _stepDurationMs() {
+	            var bpm = typeof this._bpm === 'number' && isFinite(this._bpm) && this._bpm > 0 ? this._bpm : 1;
+	            return 60 * 1000 / bpm;
+	        }
+
+	        // Start sequencer from step 1 (index 0) with a clean state.
 
 	    }, {
 	        key: 'play',
 	        value: function play() {
-	            var _this2 = this;
+	            // Already running: nothing to restart. A fresh start always goes
+	            // through stop() first, which resets the pointer and note record.
+	            if (this._playing) return this;
 
-	            clearInterval(this._interval);
-	            this._interval = setInterval(function () {
-	                return _this2._advanceSeq();
-	            }, 60 * 1000 / this._bpm);
+	            this._playing = true;
+
+	            // Some browsers create the AudioContext suspended before a user
+	            // gesture; a Seq Enable click is a gesture, so nudge the contexts.
+	            this._voices.forEach(function (v) {
+	                if (v.ctx && v.ctx.state === 'suspended' && typeof v.ctx.resume === 'function') {
+	                    var resumed = v.ctx.resume();
+	                    if (resumed && typeof resumed.catch === 'function') resumed.catch(function () {});
+	                }
+	            });
+
+	            // Clean playback state: step 1 and no carried-over note.
+	            this._currentStep = 0;
+	            this._lastNote = null;
+	            this._prevNote = null;
+
+	            this._stopScheduler();
+
+	            // Dispatch step 0 immediately so the first step is never missed
+	            // (and the LED lights step 1 at once), then arm the tempo scheduler
+	            // for the following steps.
+	            this._dispatchCurrent();
+	            this._startScheduler();
+
 	            return this;
 	        }
 
-	        // Stop sequencer
+	        // Stop sequencer: clear the timer, let every voice run its release tail,
+	        // and reset the pointer plus the previous-note record so the next play()
+	        // starts cleanly from step 1.
 
 	    }, {
 	        key: 'stop',
 	        value: function stop() {
-	            clearInterval(this._interval);
+	            this._playing = false;
+	            this._stopScheduler();
+
+	            // Ask all voices to release. Their release ramps are allowed to finish
+	            // naturally; we do not cancel or kill them here.
 	            this._voices.forEach(function (o) {
-	                return o.stop();
+	                if (o && typeof o.stop === 'function') o.stop();
 	            });
+
+	            // Reset the shared pointer / residual-note state.
+	            this._currentStep = 0;
+	            this._lastNote = null;
+	            this._prevNote = null;
+
 	            return this;
 	        }
 
-	        // Move current step pointer to next available step
+	        // Start the recursive step scheduler. Each tick advances one step and
+	        // re-arms itself using the current BPM, so tempo changes apply at the
+	        // next step boundary without tearing down the playback state.
+
+	    }, {
+	        key: '_startScheduler',
+	        value: function _startScheduler() {
+	            var _this = this;
+
+	            this._stopScheduler();
+	            var tick = function tick() {
+	                _this._interval = null;
+	                if (!_this._playing) return;
+	                _this._advanceSeq();
+	                if (_this._playing) _this._interval = setTimeout(tick, _this._stepDurationMs());
+	            };
+	            this._interval = setTimeout(tick, this._stepDurationMs());
+	        }
+	    }, {
+	        key: '_stopScheduler',
+	        value: function _stopScheduler() {
+	            if (this._interval !== null && this._interval !== undefined) {
+	                clearTimeout(this._interval);
+	                this._interval = null;
+	            }
+	        }
+
+	        // Timer entry point: move the pointer to the next step (wrapping at
+	        // `_length`) and dispatch it.
 
 	    }, {
 	        key: '_advanceSeq',
 	        value: function _advanceSeq() {
-	            var note = this.seq.getNote(this._currentStep);
-	            var volume = this.seq.getVolume(this._currentStep);
+	            this._currentStep = (this._currentStep + 1) % this._length;
+	            this._dispatchCurrent();
+	        }
 
-	            if (note && this._prevNote && note.freq !== this._prevNote.freq) this._voices.forEach(function (o) {
-	                return o.stop();
-	            });
+	        // Dispatch the step currently pointed at. This is the only place where
+	        // sequence data is mapped onto voices and playback state is updated.
+
+	    }, {
+	        key: '_dispatchCurrent',
+	        value: function _dispatchCurrent() {
+	            var step = this._currentStep;
+	            var note = this.seq.getNote(step);
+	            var volume = this.seq.getVolume(step);
+
 	            if (note) {
+	                // Sounding step: record the note so later transitions can compare
+	                // against exactly what was scheduled.
+	                this._lastNote = note;
+	                this._prevNote = note;
+
 	                this._voices.forEach(function (v) {
-	                    return v.setNote(note);
+	                    v.setNote(note);
+	                    // Steps authored without an explicit volume keep the voice's
+	                    // current/default level instead of becoming NaN.
+	                    if (typeof volume === 'number' && isFinite(volume)) v.setVolume(volume);
+	                    // Always retrigger so this step's pitch AND volume take effect
+	                    // (including repeated pitches and notes after a rest).
+	                    v.play();
 	                });
+	            } else {
+	                // Rest step: silence every voice through its release and clear the
+	                // residual note. The next sounding step must not inherit this
+	                // step's absence as the previous pitch/volume.
+	                this._lastNote = null;
+	                this._prevNote = null;
 	                this._voices.forEach(function (v) {
-	                    return v.setVolume(volume);
-	                });
-	                this._voices.forEach(function (v) {
-	                    return v.play();
+	                    if (v && typeof v.stop === 'function') v.stop();
 	                });
 	            }
 
-	            if (++this._currentStep >= this._length) this._currentStep = 0;
-	            this._prevNote = note;
+	            return this;
+	        }
+
+	        // Snapshot of the shared playback state (handy for scripts/tests/UI).
+
+	    }, {
+	        key: 'getState',
+	        value: function getState() {
+	            return {
+	                playing: this._playing,
+	                currentStep: this._currentStep,
+	                length: this._length,
+	                bpm: this._bpm,
+	                lastNote: this._lastNote
+	            };
 	        }
 
 	        // Set the current sequence
@@ -19528,6 +19865,7 @@
 	    _createClass(Sequence, [{
 	        key: 'setNote',
 	        value: function setNote(step, note) {
+	            if (!this._data[step]) this._data[step] = [];
 	            this._data[step].note = note;
 	        }
 
@@ -19536,6 +19874,7 @@
 	    }, {
 	        key: 'setVolume',
 	        value: function setVolume(step, volume) {
+	            if (!this._data[step]) this._data[step] = [];
 	            this._data[step].volume = volume;
 	        }
 
@@ -19553,7 +19892,7 @@
 	    }, {
 	        key: 'getNote',
 	        value: function getNote(step) {
-	            return this._data[step].note;
+	            return this._data[step] ? this._data[step].note : undefined;
 	        }
 
 	        // Get the volume data at a given step
@@ -19561,16 +19900,16 @@
 	    }, {
 	        key: 'getVolume',
 	        value: function getVolume(step) {
-	            return this._data[step].volume;
+	            return this._data[step] ? this._data[step].volume : undefined;
 	        }
 	    }]);
 
 	    return Sequence;
 	}();
 
-/***/ },
+/***/ }),
 /* 29 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19733,9 +20072,9 @@
 
 	exports.default = Keys;
 
-/***/ },
+/***/ }),
 /* 30 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19837,6 +20176,7 @@
 	        key: 'check',
 	        value: function check(fn) {
 	            this._checkFn = fn;
+	            return this;
 	        }
 	    }, {
 	        key: 'on',
@@ -19857,9 +20197,9 @@
 
 	exports.default = Led;
 
-/***/ },
+/***/ }),
 /* 31 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -19920,10 +20260,9 @@
 	                text: 'Off',
 	                value: 0
 	            }
-	        };
 
-	        // Title label
-	        _this.titleLabel = new _label2.default(canvas).setOffset(_this, _this._width / 2, 59).dynamicText(function () {
+	            // Title label
+	        };_this.titleLabel = new _label2.default(canvas).setOffset(_this, _this._width / 2, 59).dynamicText(function () {
 	            return _this._title;
 	        });
 
@@ -20034,9 +20373,9 @@
 
 	exports.default = Switch;
 
-/***/ },
+/***/ }),
 /* 32 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -20101,9 +20440,9 @@
 
 	exports.default = Rectangle;
 
-/***/ },
+/***/ }),
 /* 33 */
-/***/ function(module, exports, __webpack_require__) {
+/***/ (function(module, exports, __webpack_require__) {
 
 	'use strict';
 
@@ -20195,5 +20534,5 @@
 
 	exports.default = Oscillator;
 
-/***/ }
+/***/ })
 /******/ ]);

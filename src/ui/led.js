@@ -70,6 +70,7 @@ export default class Led extends UIObj {
 
     check(fn) {
         this._checkFn = fn
+        return this
     }
 
     on() {

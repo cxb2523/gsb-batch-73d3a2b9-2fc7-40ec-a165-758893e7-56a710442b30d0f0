@@ -15,6 +15,7 @@ module.exports = {
     },
 
     output: {
+        path: __dirname,
         publicPath: '',
         filename: 'bundle.js'
     },
@@ -33,7 +34,9 @@ module.exports = {
             loaders: ['babel-loader']
         }, {
             test: /\.scss$/,
-            loaders: ["style-loader", "css-loader", "sass-loader"]
+            // Dart-Sass-backed local loader (see build/scss-loader.js); keeps
+            // the original style-loader -> css-loader -> sass chain shape.
+            loaders: ["style-loader", "css-loader", path.join(__dirname, 'build', 'scss-loader.js')]
         }, {
             test: /\.(jpg|png)$/,
             loader: "file?name=[path][name].[ext]"

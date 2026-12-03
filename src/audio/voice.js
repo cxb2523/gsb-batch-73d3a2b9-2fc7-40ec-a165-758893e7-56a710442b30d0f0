@@ -58,7 +58,7 @@ export default class Voice extends AudioObj {
                 this.osc.frequency.setTargetAtTime(note.freq, this.ctx.currentTime, this.freqEnvelopeTc);
                 break;
             default:
-                this.osc.frequency.setValueAtTime(note.freq, 0)
+                this.osc.frequency.setValueAtTime(note.freq, this.ctx.currentTime)
         }
 
         return this
@@ -66,24 +66,49 @@ export default class Voice extends AudioObj {
 
     // Control
 
+    // Trigger (or retrigger) the envelope for a note event. Unlike a
+    // held-key note, every sequencer step is a fresh event: even when the
+    // previous step is still ringing (`_playing` is true) the attack must be
+    // restarted and the step's own volume applied, otherwise repeated pitches
+    // or notes following a rest keep the stale envelope/level.
     play() {
-        if (this._playing) return
         this._playing = true;
 
-        // Attack
-        this.vca.gain.cancelScheduledValues(this.ctx.currentTime - 1);
-        this.vca.gain.linearRampToValueAtTime(this._enabled * 0.0005, this.ctx.currentTime)
-        this.vca.gain.linearRampToValueAtTime(this._enabled * this._volume * 0.5, this.ctx.currentTime + 0.03 + this._attack)
+        const now = this.ctx.currentTime
+        const gain = this.vca.gain
+
+        // Cancel any in-flight automation and re-anchor at the near-zero
+        // attack floor. We schedule explicit values instead of reading
+        // `gain.value`, which reports the last set value rather than the
+        // interpolated level of a running ramp.
+        gain.cancelScheduledValues(now);
+        gain.setValueAtTime(this._enabled * 0.0005, now)
+        gain.linearRampToValueAtTime(this._enabled * this._volume * 0.5, this.ctx.currentTime + 0.03 + this._attack)
+
+        return this
     }
 
+    // Begin the release tail. The ramp starts from the level currently
+    // sounding (cancelAndHoldAtTime computes the interpolated value when
+    // available) so stop() actually lets the voice fade out instead of
+    // jumping to zero / ramping upward from a stale `gain.value`.
     stop() {
         if (!this._playing) return
         this._playing = false
 
-        // Release
-        this.vca.gain.cancelScheduledValues(this.ctx.currentTime - 1);
-        this.vca.gain.setValueAtTime(this._enabled * this.vca.gain.value, this.ctx.currentTime)
-        this.vca.gain.linearRampToValueAtTime(this._enabled * 0.0005, this.ctx.currentTime + 0.03 + this._release)
+        const now = this.ctx.currentTime
+        const gain = this.vca.gain
+        const releaseEnd = now + 0.03 + this._release
+
+        if (typeof gain.cancelAndHoldAtTime === 'function') {
+            gain.cancelAndHoldAtTime(now)
+        } else {
+            gain.cancelScheduledValues(now)
+            gain.setValueAtTime(this._enabled * this._volume * 0.5, now)
+        }
+        gain.linearRampToValueAtTime(this._enabled * 0.0005, releaseEnd)
+
+        return this
     }
 
     enable(setting) {
@@ -120,10 +145,10 @@ export default class Voice extends AudioObj {
         this._transpose = _.clamp(this._transpose - 1, -11, 12)
     }
 
-    // Volume
-
+    // Volume. Ignore non-finite values (e.g. an uninitialised step volume)
+    // so an envelope target can never become NaN.
     setVolume(volume) {
-        this._volume = volume
+        if (typeof volume === 'number' && isFinite(volume)) this._volume = volume
         return this
     }
 

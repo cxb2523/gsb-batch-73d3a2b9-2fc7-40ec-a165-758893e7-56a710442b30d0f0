@@ -72,5 +72,9 @@ new Knob(canvas, 'BPM').setPos(680, 245).setRadius(10).setTitleY(28).setMinMax(3
 _.times(8, i => {
     new Knobs.SequencerVolumeKnob(canvas, sequencer, i).setPos(200 + 65 * i, 550)
     new Knobs.SequencerNoteKnob(canvas, sequencer, i, 5).setPos(200 + 65 * i, 475)
-    new Led(canvas).setPos(200 + 65 * i, 410).setColor('red').check(() => sequencer._currentStep == i)
+    new Led(canvas).setPos(200 + 65 * i, 410).setColor('red').check(() => sequencer._playing && sequencer._currentStep == i)
 })
+
+// Expose the playback core for scripted browser verification (timing/state
+// checks can drive the real Sequencer and inspect the canvas/LED state).
+if (typeof window !== 'undefined') window.ToneMon = { sequencer, canvas, Notes }

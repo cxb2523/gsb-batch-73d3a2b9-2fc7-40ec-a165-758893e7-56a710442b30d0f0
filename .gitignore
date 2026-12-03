@@ -1,0 +1,8 @@
+node_modules
+.addfox
+dist
+test
+.VSCoudeCounter
+*.zip
+parcel-bundle-reports
+.parcel-cache

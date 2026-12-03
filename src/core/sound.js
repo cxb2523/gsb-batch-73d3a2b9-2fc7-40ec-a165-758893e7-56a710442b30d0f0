@@ -25,6 +25,7 @@ export default class Sound extends Emitter {
         this._config = config;
 
         this._data = null;
+        this._destroyed = false;
         this._fadeTimeout = null;
         this._isTouchLocked = false;
         this._loader = null;
@@ -67,6 +68,10 @@ export default class Sound extends Emitter {
 
     load(config = null) {
         this.stop();
+        if (this._source) {
+            this._source.destroy();
+        }
+        this._effects && this._effects.clearSource();
         this._source = null;
 
         if (!config || file.containsURL(config)) {
@@ -83,9 +88,12 @@ export default class Sound extends Emitter {
     }
 
     play(delay, offset) {
+        if (this._destroyed) {
+            return this;
+        }
         if (!this._source || this._isTouchLocked) {
             this._playWhenReady = () => {
-                if (this._source) {
+                if (this._source && !this._destroyed) {
                     this.play(delay, offset);
                 }
             };
@@ -121,13 +129,26 @@ export default class Sound extends Emitter {
     }
 
     pause() {
+        if (this._destroyed) {
+            return this;
+        }
         this._source && this._source.pause();
         this.emit('pause', this);
         return this;
     }
 
     stop(delay) {
+        if (this._destroyed) {
+            return this;
+        }
         this._source && this._source.stop(delay || 0);
+        // one-shot sources (oscillator / microphone) leave a dead,
+        // unplayable node behind on stop: drop it from the effects chain
+        // so no stopped node is ever referenced. play() reconnects a
+        // freshly created node.
+        if (this._source && this._source.oneShot && this._effects) {
+            this._effects.clearSource();
+        }
         this.emit('stop', this);
         return this;
     }
@@ -138,7 +159,7 @@ export default class Sound extends Emitter {
     }
 
     fade(volume, duration = 1) {
-        if (!this._source) {
+        if (!this._source || this._destroyed) {
             return this;
         }
 
@@ -178,6 +199,7 @@ export default class Sound extends Emitter {
 
     unload() {
         this._source && this._source.destroy();
+        this._effects && this._effects.clearSource();
         this._loader && this._loader.destroy();
         this._data = null;
         this._playWhenReady = null;
@@ -192,6 +214,11 @@ export default class Sound extends Emitter {
     }
 
     destroy() {
+        if (this._destroyed) {
+            return;
+        }
+        this._destroyed = true;
+        window.clearTimeout(this._fadeTimeout);
         this._source && this._source.destroy();
         this._effects && this._effects.destroy();
         this._gain && this._gain.disconnect();
@@ -214,6 +241,9 @@ export default class Sound extends Emitter {
     }
 
     waveform(length) {
+        if (this._destroyed) {
+            return null;
+        }
         if (!this._wave) {
             this._wave = utils.waveform();
         }
@@ -232,6 +262,9 @@ export default class Sound extends Emitter {
     }
 
     set currentTime(value) {
+        if (this._destroyed) {
+            return;
+        }
         if (this._source) {
             const playing = this._source.playing;
             this._source.stop();
@@ -261,10 +294,13 @@ export default class Sound extends Emitter {
     }
 
     get effects() {
-        return this._effects._nodes;
+        return this._effects ? this._effects._nodes : [];
     }
 
     set effects(value) {
+        if (this._destroyed || !this._effects) {
+            return;
+        }
         this._effects.removeAll().add(value);
     }
 
@@ -296,10 +332,13 @@ export default class Sound extends Emitter {
 
     // for media element source
     get groupVolume() {
-        return this._source.groupVolume;
+        return this._source ? this._source.groupVolume : 1;
     }
 
     set groupVolume(value) {
+        if (this._destroyed) {
+            return;
+        }
         if (this._source && this._source.hasOwnProperty('groupVolume')) {
             this._source.groupVolume = value;
         }
@@ -332,12 +371,17 @@ export default class Sound extends Emitter {
     }
 
     get singlePlay() {
-        return this._config.singlePlay;
+        return this._config ? this._config.singlePlay : false;
     }
 
     set singlePlay(value) {
+        if (this._destroyed || !this._config) {
+            return;
+        }
         this._config.singlePlay = value;
-        this._source.singlePlay = value;
+        if (this._source) {
+            this._source.singlePlay = value;
+        }
     }
 
     get config() {
@@ -376,10 +420,13 @@ export default class Sound extends Emitter {
     }
 
     get volume() {
-        return this._gain.gain.value;
+        return this._gain ? this._gain.gain.value : 0;
     }
 
     set volume(value) {
+        if (this._destroyed || !this._gain) {
+            return;
+        }
         if (!isSafeNumber(value)) {
             return;
         }
@@ -405,7 +452,32 @@ export default class Sound extends Emitter {
         return this._userData;
     }
 
+    /**
+     * Public API for swapping the live source. The previous source is
+     * stopped and destroyed and removed from the effects chain before
+     * the new one is created and connected at the chain head.
+     * Equivalent to assigning sound.data.
+     */
+    setSource(data) {
+        if (this._destroyed) {
+            return this;
+        }
+        this.data = data;
+        return this;
+    }
+
     _createSource(data) {
+        // release the previous source before wiring a new one so old
+        // source nodes can neither sound through nor remain referenced
+        // by the effects chain (no cross-talk / dead references).
+        if (this._source) {
+            try {
+                this._source.destroy();
+            } catch (e) {}
+            this._effects && this._effects.clearSource();
+            this._source = null;
+        }
+
         const isAudioBuffer = file.isAudioBuffer(data);
         if (isAudioBuffer || file.isMediaElement(data)) {
             const Fn = isAudioBuffer ? BufferSource : MediaSource;
@@ -441,11 +513,14 @@ export default class Sound extends Emitter {
     }
 
     _onLoadError(err) {
+        if (this._destroyed) {
+            return;
+        }
         if (this.listenerCount('error')) {
             this.emit('error', this, err);
             return;
         }
-        console.error('Sound load error', this._loader.url);
+        console.error('Sound load error', this._loader && this._loader.url);
     }
 }
 

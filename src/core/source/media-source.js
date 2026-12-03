@@ -1,5 +1,6 @@
 export default function MediaSource(el, context, onEnded) {
     const api = {};
+    let destroyed = false;
     let ended = false;
     let endedCallback = onEnded;
     let delayTimeout = null;
@@ -23,6 +24,9 @@ export default function MediaSource(el, context, onEnded) {
      */
 
     function load(url) {
+        if (!el) {
+            return;
+        }
         el.src = url;
         el.load();
         ended = false;
@@ -36,7 +40,7 @@ export default function MediaSource(el, context, onEnded) {
 
     function readyHandler() {
         el.removeEventListener('canplaythrough', readyHandler);
-        if (playing) {
+        if (playing && el) {
             el.play();
         }
     }
@@ -46,6 +50,9 @@ export default function MediaSource(el, context, onEnded) {
      */
 
     function endedHandler() {
+        if (!el) {
+            return;
+        }
 
         if (loop) {
             el.currentTime = 0;
@@ -67,8 +74,18 @@ export default function MediaSource(el, context, onEnded) {
         }
     }
 
+    function clearDelayTimeout() {
+        if (delayTimeout) {
+            clearTimeout(delayTimeout);
+            delayTimeout = null;
+        }
+    }
+
     function play(delay, offset) {
-        clearTimeout(delayTimeout);
+        if (destroyed || !el) {
+            return;
+        }
+        clearDelayTimeout();
 
         el.volume = volume * groupVolume;
         el.playbackRate = playbackRate;
@@ -78,7 +95,16 @@ export default function MediaSource(el, context, onEnded) {
         }
 
         if (delay) {
-            delayTimeout = setTimeout(play, delay);
+            // a pending delayed start must not survive stop/destroy:
+            // the timeout is cancelled by both and the callback bails
+            // out if the source was torn down in the meantime
+            delayTimeout = setTimeout(() => {
+                delayTimeout = null;
+                if (destroyed || !el) {
+                    return;
+                }
+                el.play();
+            }, delay);
         } else {
             // el.load();
             el.play();
@@ -100,7 +126,7 @@ export default function MediaSource(el, context, onEnded) {
     }
 
     function pause() {
-        clearTimeout(delayTimeout);
+        clearDelayTimeout();
 
         if (!el) {
             return;
@@ -112,7 +138,7 @@ export default function MediaSource(el, context, onEnded) {
     }
 
     function stop() {
-        clearTimeout(delayTimeout);
+        clearDelayTimeout();
 
         if (!el) {
             return;
@@ -137,8 +163,15 @@ export default function MediaSource(el, context, onEnded) {
      */
 
     function destroy() {
-        el.removeEventListener('ended', endedHandler);
-        el.removeEventListener('canplaythrough', readyHandler);
+        if (destroyed) {
+            return;
+        }
+        destroyed = true;
+        clearDelayTimeout();
+        if (el) {
+            el.removeEventListener('ended', endedHandler);
+            el.removeEventListener('canplaythrough', readyHandler);
+        }
         stop();
         el = null;
         context = null;

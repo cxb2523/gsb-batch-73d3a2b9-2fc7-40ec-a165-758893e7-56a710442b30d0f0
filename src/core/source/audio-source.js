@@ -4,11 +4,23 @@ export default function AudioSource(Type, data, context, onEnded) {
     const api = {};
     const pool = [];
     const clones = [];
+    const connected = new Set();
+    let destroyed = false;
     let numCreated = 0;
     let singlePlay = false;
 
     function createSourceNode() {
         return sourceNode;
+    }
+
+    // every inner source feeds the stable sourceNode gain exactly once,
+    // no matter how often the pooled/cloned source is replayed
+    function connectSource(src) {
+        if (!sourceNode || connected.has(src)) {
+            return;
+        }
+        src.sourceNode.connect(sourceNode);
+        connected.add(src);
     }
 
     function disposeSource(src) {
@@ -21,7 +33,9 @@ export default function AudioSource(Type, data, context, onEnded) {
     function onSourceEnded(src) {
         if (src !== source && clones.length) {
             const index = clones.indexOf(src);
-            clones.splice(index, 1);
+            if (index > -1) {
+                clones.splice(index, 1);
+            }
             disposeSource(src);
         }
         onEnded();
@@ -48,11 +62,12 @@ export default function AudioSource(Type, data, context, onEnded) {
     }
 
     function play(delay, offset) {
-        const src = getSource();
-        if (sourceNode) {
-            src.sourceNode.connect(sourceNode);
+        if (destroyed) {
+            return;
         }
-        if (src !== source) {
+        const src = getSource();
+        connectSource(src);
+        if (src !== source && clones.indexOf(src) === -1) {
             clones.push(src);
         }
         src.play(delay, offset);
@@ -77,6 +92,10 @@ export default function AudioSource(Type, data, context, onEnded) {
     }
 
     function destroy() {
+        if (destroyed) {
+            return;
+        }
+        destroyed = true;
         source.destroy();
         while (clones.length) {
             clones.pop().destroy();
@@ -84,7 +103,10 @@ export default function AudioSource(Type, data, context, onEnded) {
         while (pool.length) {
             pool.pop().destroy();
         }
-        sourceNode.disconnect();
+        connected.clear();
+        try {
+            sourceNode.disconnect();
+        } catch (e) {}
     }
 
     /*

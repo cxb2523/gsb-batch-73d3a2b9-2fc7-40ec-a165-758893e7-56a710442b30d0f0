@@ -1,5 +1,6 @@
 export default function BufferSource(buffer, context, endedCallback) {
     const api = {};
+    let destroyed = false;
     let ended = false;
     let loop = false;
     let paused = false;
@@ -10,7 +11,7 @@ export default function BufferSource(buffer, context, endedCallback) {
     let startedAt = 0;
 
     function createSourceNode() {
-        if (!sourceNode && context) {
+        if (!sourceNode && context && !destroyed) {
             sourceNode = context.createBufferSource();
             sourceNode.buffer = buffer;
         }
@@ -38,6 +39,9 @@ export default function BufferSource(buffer, context, endedCallback) {
     }
 
     function pause() {
+        if (destroyed) {
+            return;
+        }
         const elapsed = context.currentTime - startedAt;
         stop();
         cuedAt = elapsed;
@@ -54,7 +58,7 @@ export default function BufferSource(buffer, context, endedCallback) {
     }
 
     function play(delay = 0, offset = 0) {
-        if (playing) {
+        if (playing || destroyed) {
             return;
         }
 
@@ -92,6 +96,10 @@ export default function BufferSource(buffer, context, endedCallback) {
      */
 
     function destroy() {
+        if (destroyed) {
+            return;
+        }
+        destroyed = true;
         stop();
         buffer = null;
         context = null;

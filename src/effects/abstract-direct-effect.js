@@ -10,7 +10,7 @@ export default class AbstractDirectEffect {
     }
 
     disconnect(...args) {
-        this._node.disconnect(args);
+        this._node.disconnect(...args);
     }
 
     update() {

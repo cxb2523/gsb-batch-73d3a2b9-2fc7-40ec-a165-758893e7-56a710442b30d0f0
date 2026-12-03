@@ -5,6 +5,7 @@ export default function OscillatorSource(type, context) {
         playing = false,
         sourceNode = null, // OscillatorSourceNode
         startedAt = 0,
+        destroyed = false,
         frequency = 200,
         api = null;
 
@@ -22,6 +23,9 @@ export default function OscillatorSource(type, context) {
      */
 
     function play(delay) {
+        if (destroyed) {
+            return;
+        }
         delay = delay || 0;
         if (delay) {
             delay = context.currentTime + delay;
@@ -45,6 +49,7 @@ export default function OscillatorSource(type, context) {
     function stop() {
         if (sourceNode) {
             try {
+                sourceNode.disconnect();
                 sourceNode.stop(0);
             } catch (e) {}
             sourceNode = null;
@@ -57,6 +62,9 @@ export default function OscillatorSource(type, context) {
     }
 
     function pause() {
+        if (destroyed) {
+            return;
+        }
         const elapsed = context.currentTime - startedAt;
         stop();
         cuedAt = elapsed;
@@ -69,6 +77,10 @@ export default function OscillatorSource(type, context) {
      */
 
     function destroy() {
+        if (destroyed) {
+            return;
+        }
+        destroyed = true;
         stop();
         context = null;
         sourceNode = null;
@@ -82,7 +94,9 @@ export default function OscillatorSource(type, context) {
         play: play,
         pause: pause,
         stop: stop,
-        destroy: destroy
+        destroy: destroy,
+        // this source cannot be restarted: each play() builds a new node
+        oneShot: true
     };
 
     /*

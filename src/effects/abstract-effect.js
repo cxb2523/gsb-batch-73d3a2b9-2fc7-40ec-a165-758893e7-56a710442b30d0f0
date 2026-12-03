@@ -59,7 +59,7 @@ export default class AbstractEffect {
     }
 
     disconnect(...args) {
-        this._out.disconnect(args);
+        this._out.disconnect(...args);
     }
 
     setSafeParamValue(param, value) {

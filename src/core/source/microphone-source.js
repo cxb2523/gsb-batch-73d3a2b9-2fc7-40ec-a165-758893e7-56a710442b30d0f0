@@ -4,7 +4,8 @@ export default function MicrophoneSource(stream, context) {
         cuedAt = 0,
         playing = false,
         sourceNode = null, // MicrophoneSourceNode
-        startedAt = 0;
+        startedAt = 0,
+        destroyed = false;
 
     function createSourceNode() {
         if (!sourceNode && context) {
@@ -23,6 +24,9 @@ export default function MicrophoneSource(stream, context) {
      */
 
     function play(delay) {
+        if (destroyed) {
+            return;
+        }
         delay = delay ? context.currentTime + delay : 0;
 
         createSourceNode();
@@ -38,6 +42,7 @@ export default function MicrophoneSource(stream, context) {
     function stop() {
         if (sourceNode) {
             try {
+                sourceNode.disconnect();
                 sourceNode.stop(0);
             } catch (e) {}
             sourceNode = null;
@@ -50,6 +55,9 @@ export default function MicrophoneSource(stream, context) {
     }
 
     function pause() {
+        if (destroyed) {
+            return;
+        }
         const elapsed = context.currentTime - startedAt;
         stop();
         cuedAt = elapsed;
@@ -62,6 +70,10 @@ export default function MicrophoneSource(stream, context) {
      */
 
     function destroy() {
+        if (destroyed) {
+            return;
+        }
+        destroyed = true;
         stop();
         context = null;
         sourceNode = null;
@@ -80,7 +92,9 @@ export default function MicrophoneSource(stream, context) {
         destroy,
 
         duration: 0,
-        progress: 0
+        progress: 0,
+        // this source cannot be restarted: each play() builds a new node
+        oneShot: true
     };
 
     /*

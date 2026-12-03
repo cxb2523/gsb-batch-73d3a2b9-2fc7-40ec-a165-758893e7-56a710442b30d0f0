@@ -21,6 +21,48 @@ import { GameOverModal } from './components/GameOverModal';
 import { LetterRainCanvas } from './components/LetterRainCanvas';
 import { MobileKeyboard } from './components/MobileKeyboard';
 import { Play, Globe, Zap, Keyboard, AlignLeft } from 'lucide-react';
+import {
+  applyCompletedWordStats,
+  applyHitStats,
+  applyMissedPressStats,
+  applyMissedWordStats,
+  advanceNotes,
+  computeRhythmLayout,
+  computeWpm,
+  createRound,
+  createGameClock,
+  elapsedPlayMs,
+  evaluateKeyPress,
+  pauseClock,
+  resumeClock,
+  shiftJudgmentsForPause,
+  takeNextWord,
+  transitionToNextWord,
+  type GameClock,
+  type RhythmLayout
+} from './game/rhythmEngine';
+import { noteScreenPosition } from './game/rhythm';
+
+const EMPTY_STATS: GameStats = {
+  score: 0,
+  combo: 0,
+  maxCombo: 0,
+  multiplier: 1,
+  perfectCount: 0,
+  greatCount: 0,
+  goodCount: 0,
+  missCount: 0,
+  missedWordsCount: 0,
+  currentSpeed: 0.7,
+  totalLettersTyped: 0,
+  correctLettersTyped: 0,
+  completedWordsCount: 0,
+  level: 1,
+  activeDifficulty: 'easy',
+  startTime: null,
+  wpm: 0,
+  accuracy: 100
+};
 
 export const App: React.FC = () => {
   // Game States
@@ -55,42 +97,50 @@ export const App: React.FC = () => {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   // Statistics
-  const [stats, setStats] = useState<GameStats>({
-    score: 0,
-    combo: 0,
-    maxCombo: 0,
-    multiplier: 1,
-    perfectCount: 0,
-    greatCount: 0,
-    goodCount: 0,
-    missCount: 0,
-    missedWordsCount: 0,
-    currentSpeed: 0.7,
-    totalLettersTyped: 0,
-    correctLettersTyped: 0,
-    completedWordsCount: 0,
-    level: 1,
-    activeDifficulty: 'easy',
-    startTime: null,
-    wpm: 0,
-    accuracy: 100
-  });
+  const [stats, setStats] = useState<GameStats>(EMPTY_STATS);
 
   const [levelUpInfo, setLevelUpInfo] = useState<{ level: number; difficulty: string } | null>(null);
   const levelUpBannerRef = useRef<HTMLDivElement | null>(null);
 
-  // Keep refs updated for animation frame loop
+  // ------------------------------------------------------------------
+  // Refs kept in sync so animation frames / key handlers never read stale state
+  // ------------------------------------------------------------------
   const currentWordRef = useRef<WordItem | null>(null);
   const upcomingWordsRef = useRef<string[]>([]);
   const notesRef = useRef<NoteNode[]>([]);
+  const judgmentsRef = useRef<HitJudgment[]>([]);
   const gameStateRef = useRef(gameState);
   const statsRef = useRef(stats);
+  const settingsRef = useRef(settings);
+
+  // Shared rhythm layout: written by the canvas, read by the keyboard handler.
+  // Starts from a window-sized estimate until the first frame reports the real
+  // canvas size.
+  const layoutRef = useRef<RhythmLayout>(
+    computeRhythmLayout(
+      typeof window === 'undefined' ? 1 : window.innerWidth,
+      typeof window === 'undefined' ? 1 : window.innerHeight,
+      false
+    )
+  );
+
+  // Pause-aware clock. `elapsedPlayMs` excludes all paused time.
+  const clockRef = useRef<GameClock>(createGameClock(Date.now()));
+
+  // Small delayed transition after a missed word so the red note is visible.
+  // Counted in play-time milliseconds, so it freezes while paused.
+  const pendingAdvanceRef = useRef<{ remainingMs: number } | null>(null);
+
+  // Guards against handling the same word-death twice across animation frames.
+  const wordDeathHandledRef = useRef(false);
 
   currentWordRef.current = currentWord;
   upcomingWordsRef.current = upcomingWords;
   notesRef.current = notes;
+  judgmentsRef.current = judgments;
   gameStateRef.current = gameState;
   statsRef.current = stats;
+  settingsRef.current = settings;
 
   // Auto-detect mobile touch screen on mount
   useEffect(() => {
@@ -107,193 +157,173 @@ export const App: React.FC = () => {
     soundEngine.setMusicVolume(settings.musicVolume);
   }, [settings]);
 
-  // Spawn notes for a new word
-  const spawnWordNotes = useCallback((wordText: string, wordId: string) => {
-    const newNotes: NoteNode[] = [];
-    const numLanes = 4;
-
-    for (let i = 0; i < wordText.length; i++) {
-      const char = wordText[i];
-      const laneIndex = (i * 1 + Math.floor(Math.random() * 2)) % numLanes;
-      const initialProgress = -0.18 * i;
-
-      newNotes.push({
-        id: `${wordId}-${i}-${Date.now()}`,
-        char: char.toLowerCase(),
-        wordId,
-        charIndex: i,
-        laneIndex,
-        progress: initialProgress,
-        x: 0,
-        y: 0,
-        hit: false,
-        missed: false
-      });
-    }
-
-    setNotes(newNotes);
-    notesRef.current = newNotes;
+  const commitStats = useCallback((next: GameStats) => {
+    statsRef.current = next;
+    setStats(next);
   }, []);
 
-  // Advance to next word in queue
-  const advanceToNextWord = useCallback((diff?: Difficulty) => {
-    const activeDiff = diff || statsRef.current.activeDifficulty || 'easy';
-    const queue = upcomingWordsRef.current;
+  const commitNotes = useCallback((next: NoteNode[]) => {
+    notesRef.current = next;
+    setNotes(next);
+  }, []);
 
-    const nextWordText = queue[0] || getRandomWord(settings.language, activeDiff);
-    const newUpcoming = [
-      ...queue.slice(1),
-      getRandomWord(settings.language, activeDiff)
-    ];
-    const newWordId = `word-${Date.now()}`;
+  const commitWord = useCallback((next: WordItem | null) => {
+    currentWordRef.current = next;
+    setCurrentWord(next);
+  }, []);
 
-    const newWordItem: WordItem = {
-      id: newWordId,
-      text: nextWordText,
-      typedIndex: 0,
-      isCompleted: false
-    };
+  const commitQueue = useCallback((next: string[]) => {
+    upcomingWordsRef.current = next;
+    setUpcomingWords(next);
+  }, []);
 
-    setCurrentWord(newWordItem);
-    currentWordRef.current = newWordItem;
-    setUpcomingWords(newUpcoming);
-    upcomingWordsRef.current = newUpcoming;
+  const commitJudgments = useCallback((next: HitJudgment[]) => {
+    judgmentsRef.current = next;
+    setJudgments(next);
+  }, []);
 
-    spawnWordNotes(nextWordText, newWordId);
-  }, [settings.language, spawnWordNotes]);
+  // Advance to next word in queue. Every old note is discarded with the new
+  // word's freshly generated notes, so no note can survive a word change.
+  const advanceToNextWord = useCallback(
+    (diff?: Difficulty) => {
+      const activeDiff = diff || statsRef.current.activeDifficulty || 'easy';
+      const queue = upcomingWordsRef.current;
+      const selection = takeNextWord(
+        queue,
+        () => getRandomWord(settingsRef.current.language, activeDiff),
+        `word-${Date.now()}`
+      );
+      const transition = transitionToNextWord(
+        selection.text,
+        selection.wordId,
+        layoutRef.current
+      );
 
-  const hasAdvancedRef = useRef(false);
+      commitWord(transition.word);
+      commitQueue(selection.queue);
+      commitNotes(transition.notes);
 
-  // Handle Word Completion & Level Progression Logic
-  const handleWordCompleted = useCallback((wasSuccess: boolean) => {
-    const currentCompleted = statsRef.current.completedWordsCount || 0;
+      pendingAdvanceRef.current = null;
+      wordDeathHandledRef.current = false;
+    },
+    [commitWord, commitQueue, commitNotes]
+  );
 
-    if (wasSuccess) {
-      const newCompletedWords = currentCompleted + 1;
-      let newLevel = 1;
-      let newDifficulty: Difficulty = 'easy';
-      let newSpeed = 0.7;
+  // A whole word was missed: loses a life, resets combo, then swaps to a new
+  // word after a short visual delay. Three lost lives end the round.
+  const handleMissedWord = useCallback(() => {
+    const result = applyMissedWordStats(statsRef.current);
+    commitStats(result.stats);
+    soundEngine.playHit('MISS');
 
-      if (newCompletedWords >= 18) {
-        newLevel = 4;
-        newDifficulty = 'expert';
-        newSpeed = 1.85;
-      } else if (newCompletedWords >= 10) {
-        newLevel = 3;
-        newDifficulty = 'hard';
-        newSpeed = 1.45;
-      } else if (newCompletedWords >= 4) {
-        newLevel = 2;
-        newDifficulty = 'medium';
-        newSpeed = 1.05;
-      } else {
-        newLevel = 1;
-        newDifficulty = 'easy';
-        newSpeed = Math.min(1.0, 0.7 + newCompletedWords * 0.08);
-      }
-
-      const prevLevel = statsRef.current.level || 1;
-
-      if (newLevel > prevLevel) {
-        soundEngine.playComboUp(4);
-        setLevelUpInfo({ level: newLevel, difficulty: newDifficulty });
-        setTimeout(() => {
-          animationService.animateLevelUpBanner(levelUpBannerRef.current);
-        }, 30);
-      }
-
-      setStats(s => ({
-        ...s,
-        completedWordsCount: newCompletedWords,
-        level: newLevel,
-        activeDifficulty: newDifficulty,
-        currentSpeed: newSpeed
-      }));
-
-      setTimeout(() => {
-        advanceToNextWord(newDifficulty);
-        hasAdvancedRef.current = false;
-      }, 20);
-    } else {
-      // Word missed (fell past strike line)
-      soundEngine.playHit('MISS');
-      setStats(s => {
-        const newMissedWords = (s.missedWordsCount || 0) + 1;
-        if (newMissedWords >= 3) {
-          setTimeout(() => setGameState('gameover'), 50);
-        }
-        return {
-          ...s,
-          combo: 0,
-          multiplier: 1,
-          missCount: s.missCount + 1,
-          missedWordsCount: newMissedWords
-        };
-      });
-
-      setTimeout(() => {
-        advanceToNextWord(statsRef.current.activeDifficulty || 'easy');
-        hasAdvancedRef.current = false;
-      }, 20);
+    if (result.gameOver) {
+      commitNotes([]);
+      commitJudgments([]);
+      setParticles([]);
+      setGameState('gameover');
+      return;
     }
-  }, [advanceToNextWord]);
+
+    pendingAdvanceRef.current = { remainingMs: 20 };
+  }, [commitStats, commitNotes, commitJudgments]);
+
+  // Handle Word Completion & Level Progression. Preserves existing thresholds.
+  const handleWordCompleted = useCallback(() => {
+    const result = applyCompletedWordStats(statsRef.current);
+    commitStats(result.stats);
+
+    if (result.leveledUp) {
+      soundEngine.playComboUp(4);
+      setLevelUpInfo({
+        level: result.stats.level,
+        difficulty: result.stats.activeDifficulty
+      });
+      setTimeout(() => {
+        animationService.animateLevelUpBanner(levelUpBannerRef.current);
+      }, 30);
+    }
+
+    advanceToNextWord(result.stats.activeDifficulty);
+  }, [commitStats, advanceToNextWord]);
+
+  // Wipe every visual and combo remnant of a finished round.
+  const clearRoundRemnants = useCallback(() => {
+    commitNotes([]);
+    commitJudgments([]);
+    setParticles([]);
+    commitWord(null);
+    commitQueue([]);
+    pendingAdvanceRef.current = null;
+    wordDeathHandledRef.current = false;
+  }, [commitNotes, commitJudgments, commitWord, commitQueue]);
 
   // Start / Restart Game Round
   const startNewGame = useCallback(() => {
-    const firstWordText = getRandomWord(settings.language, 'easy');
-    const firstWordId = `word-${Date.now()}`;
+    const layout = computeRhythmLayout(
+      window.innerWidth,
+      window.innerHeight,
+      settingsRef.current.showMobileKeyboard
+    );
+    layoutRef.current = layout;
 
-    const queue: string[] = [];
-    for (let i = 0; i < 6; i++) {
-      queue.push(getRandomWord(settings.language, 'easy'));
-    }
-
-    const firstWordItem: WordItem = {
-      id: firstWordId,
-      text: firstWordText,
-      typedIndex: 0,
-      isCompleted: false
-    };
-
-    setCurrentWord(firstWordItem);
-    currentWordRef.current = firstWordItem;
-
-    setUpcomingWords(queue);
-    upcomingWordsRef.current = queue;
-
-    spawnWordNotes(firstWordText, firstWordId);
-
-    hasAdvancedRef.current = false;
-    setLevelUpInfo(null);
-
-    setStats({
-      score: 0,
-      combo: 0,
-      maxCombo: 0,
-      multiplier: 1,
-      perfectCount: 0,
-      greatCount: 0,
-      goodCount: 0,
-      missCount: 0,
-      missedWordsCount: 0,
-      currentSpeed: 0.7,
-      totalLettersTyped: 0,
-      correctLettersTyped: 0,
-      completedWordsCount: 0,
-      level: 1,
-      activeDifficulty: 'easy',
-      startTime: Date.now(),
-      wpm: 0,
-      accuracy: 100
+    const round = createRound({
+      layout,
+      drawWord: () => getRandomWord(settingsRef.current.language, 'easy'),
+      now: Date.now()
     });
 
-    setJudgments([]);
+    clockRef.current = round.clock;
+    commitWord(round.word);
+    commitQueue(round.queue);
+    commitNotes(round.notes);
+    commitStats(round.stats);
+    commitJudgments([]);
     setParticles([]);
+    pendingAdvanceRef.current = null;
+    wordDeathHandledRef.current = false;
+    setLevelUpInfo(null);
     setGameState('playing');
-  }, [settings.language, spawnWordNotes]);
+  }, [commitWord, commitQueue, commitNotes, commitStats, commitJudgments]);
+
+  // Freeze the game: stop the animation loop (via state), and stop the clock
+  // and pending word transition so nothing advances while paused.
+  const pauseGame = useCallback(() => {
+    if (gameStateRef.current !== 'playing') return;
+    clockRef.current = pauseClock(clockRef.current, Date.now());
+    setGameState('paused');
+  }, []);
+
+  // Resume from the frozen point without counting paused time. Judgment ages
+  // are shifted forward so feedback does not instantly expire on resume.
+  const resumeGame = useCallback(() => {
+    if (gameStateRef.current !== 'paused') return;
+    const now = Date.now();
+    const previous = clockRef.current;
+    const pausedFor = previous.pausedAt !== null ? now - previous.pausedAt : 0;
+    clockRef.current = resumeClock(previous, now);
+
+    if (pausedFor > 0 && judgmentsRef.current.length > 0) {
+      commitJudgments(shiftJudgmentsForPause(judgmentsRef.current, pausedFor));
+    }
+    setGameState('playing');
+  }, [commitJudgments]);
+
+  const handleTogglePause = useCallback(() => {
+    if (gameStateRef.current === 'playing') pauseGame();
+    else if (gameStateRef.current === 'paused') resumeGame();
+  }, [pauseGame, resumeGame]);
+
+  // Return to menu: clear every leftover note, judgment, particle and combo.
+  const goToMenu = useCallback(() => {
+    clearRoundRemnants();
+    clockRef.current = createGameClock(Date.now());
+    commitStats({ ...EMPTY_STATS, combo: 0, multiplier: 1 });
+    setLevelUpInfo(null);
+    setGameState('menu');
+  }, [clearRoundRemnants, commitStats]);
 
   // Create Spark Explosion Particles
-  const spawnParticles = (x: number, y: number, color: string) => {
+  const spawnParticles = useCallback((x: number, y: number, color: string) => {
     const newParticles: Particle[] = [];
     for (let i = 0; i < 18; i++) {
       const angle = Math.random() * Math.PI * 2;
@@ -311,68 +341,51 @@ export const App: React.FC = () => {
       });
     }
     setParticles(prev => [...prev, ...newParticles]);
-  };
+  }, []);
 
-  // Main Animation Loop
+  // Main Animation Loop (only runs while playing; nothing moves while paused)
   useEffect(() => {
     if (gameState !== 'playing' || settings.gameMode !== 'rhythm') return;
 
-    let animId: number;
+    let animId = 0;
     let lastTime = performance.now();
 
     const update = (now: number) => {
-      if (gameStateRef.current !== 'playing' || settings.gameMode !== 'rhythm') return;
+      if (gameStateRef.current !== 'playing') return;
 
-      const delta = (now - lastTime) / 1000;
+      const delta = Math.min(0.1, (now - lastTime) / 1000);
       lastTime = now;
 
-      // Falling speed multiplier based on progressive currentSpeed (starts at 0.7, caps at 1.85)
-      const currentSpeedMultiplier = (stats.currentSpeed || 0.7) * 0.45;
+      const layout = layoutRef.current;
+      const activeWord = currentWordRef.current;
 
-      // 1. Move all notes downwards
-      setNotes(prevNotes => {
-        let wordWasMissed = false;
-        const currWord = currentWordRef.current;
+      const tick = advanceNotes(
+        notesRef.current,
+        delta,
+        layout,
+        statsRef.current.currentSpeed,
+        activeWord
+      );
+      commitNotes(tick.notes);
 
-        const updated = prevNotes.map(note => {
-          if (note.hit || note.missed) return note;
-
-          const newProgress = note.progress + delta * currentSpeedMultiplier;
-
-          // Check if passed strike line
-          if (newProgress > 1.15) {
-            return { ...note, progress: newProgress, missed: true };
-          }
-
-          return { ...note, progress: newProgress };
-        });
-
-        // 2. Check active word letter progression & automatic advance if missed
-        if (currWord) {
-          const targetNote = updated.find(n => n.charIndex === currWord.typedIndex);
-          if (targetNote && (targetNote.missed || targetNote.progress > 1.15)) {
-            wordWasMissed = true;
-          }
-
-          const wordNotes = updated.filter(n => n.wordId === currWord.id);
-          if (wordNotes.length > 0 && wordNotes.every(n => n.hit || n.missed)) {
-            const hasUnfinishedLetters = currWord.typedIndex < currWord.text.length;
-            if (hasUnfinishedLetters) {
-              wordWasMissed = true;
-            }
-          }
+      // Delayed transition after a missed word (frozen while paused because
+      // the loop itself stops).
+      if (pendingAdvanceRef.current) {
+        pendingAdvanceRef.current.remainingMs -= delta * 1000;
+        if (pendingAdvanceRef.current.remainingMs <= 0) {
+          pendingAdvanceRef.current = null;
+          advanceToNextWord(statsRef.current.activeDifficulty);
         }
-
-        // 3. Handle Word Missed Advancement
-        if (wordWasMissed && !hasAdvancedRef.current) {
-          hasAdvancedRef.current = true;
-          handleWordCompleted(false);
+      } else if (tick.targetMissed || tick.wordExhausted) {
+        if (!wordDeathHandledRef.current) {
+          wordDeathHandledRef.current = true;
+          handleMissedWord();
         }
+      } else {
+        wordDeathHandledRef.current = false;
+      }
 
-        return updated;
-      });
-
-      // 4. Update Particles
+      // Update Particles
       setParticles(prev =>
         prev
           .map(p => ({
@@ -385,169 +398,122 @@ export const App: React.FC = () => {
           .filter(p => p.life < p.maxLife)
       );
 
-      // 5. Clean up expired judgments
-      setJudgments(prev => prev.filter(j => Date.now() - j.timestamp < 900));
-
-      // 6. Real-time WPM Calculation
-      setStats(s => {
-        if (!s.startTime) return s;
-        const elapsedMins = (Date.now() - s.startTime) / 60000;
-        if (elapsedMins <= 0) return s;
-        const currentWpm = Math.round((s.correctLettersTyped / 5) / elapsedMins);
-        return { ...s, wpm: currentWpm };
+      // Clean up expired judgments (timestamps are pause-shifted on resume so
+      // a pause freezes this cleanup rather than aging feedback out).
+      setJudgments(prev => {
+        const next = prev.filter(j => Date.now() - j.timestamp < 900);
+        judgmentsRef.current = next;
+        return next;
       });
+
+      // Real-time WPM, computed from active (unpaused) play time only.
+      const wpm = computeWpm(statsRef.current, clockRef.current, Date.now());
+      if (wpm !== statsRef.current.wpm) {
+        commitStats({ ...statsRef.current, wpm });
+      }
 
       animId = requestAnimationFrame(update);
     };
 
     animId = requestAnimationFrame(update);
     return () => cancelAnimationFrame(animId);
-  }, [gameState, settings.gameMode, stats.currentSpeed, handleWordCompleted]);
+  }, [
+    gameState,
+    settings.gameMode,
+    advanceToNextWord,
+    handleMissedWord,
+    commitNotes,
+    commitStats
+  ]);
 
   // Handle Input Keypress with Strike Line Timing Restriction
   const handleKeyPress = useCallback(
     (pressedChar: string) => {
-      if (gameState !== 'playing' || settings.gameMode !== 'rhythm' || !currentWord) return;
+      if (
+        gameStateRef.current !== 'playing' ||
+        settingsRef.current.gameMode !== 'rhythm'
+      ) {
+        return;
+      }
+      const word = currentWordRef.current;
+      if (!word) return;
 
-      const charToMatch = pressedChar.toLowerCase();
-      const targetCharIndex = currentWord.typedIndex;
-      const targetChar = currentWord.text[targetCharIndex]?.toLowerCase();
+      const layout = layoutRef.current;
+      const evaluation = evaluateKeyPress(pressedChar, word, notesRef.current, layout);
 
-      // Find active note for current target letter
-      const targetNote = notes.find(
-        n => !n.hit && !n.missed && n.charIndex === targetCharIndex
-      );
+      // No note to target (already hit or not spawned yet): ignore.
+      if (evaluation.reason === 'NO_TARGET' || !evaluation.note) return;
 
-      // Rule: Keystrokes are ONLY accepted if the target note is currently inside the bottom circles row (progress 0.70 to 1.15)
-      if (!targetNote) return;
+      const targetNote = evaluation.note;
+      const { x, y } = noteScreenPosition(targetNote.laneIndex, targetNote.progress, layout);
 
-      const isInHitWindow = targetNote.progress >= 0.70 && targetNote.progress <= 1.15;
-
-      if (!isInHitWindow) {
-        // Attempted too early (note is still above circles) or too late: resets combo & multiplier bar to x1, does NOT lose lives!
+      if (evaluation.reason !== 'ACCEPTED') {
+        // Too early / too late / wrong key: resets combo & multiplier, no life.
         soundEngine.playHit('MISS');
-        setJudgments(j => [
-          ...j,
+        const now = Date.now();
+
+        if (evaluation.reason === 'WRONG') {
+          // Wrong key: counts toward typed total (accuracy), no judgment text,
+          // matching the original rule.
+          commitStats(applyMissedPressStats(statsRef.current, true));
+          return;
+        }
+
+        // Early / late press: shows a TEMPRANO / TARDE warning without counting
+        // the keystroke as a typed letter.
+        commitJudgments([
+          ...judgmentsRef.current,
           {
-            id: `early-${Date.now()}`,
+            id: `miss-${targetNote.id}-${now}`,
             type: 'MISS',
-            x: targetNote.x || window.innerWidth / 2,
-            y: targetNote.y || window.innerHeight * 0.72,
-            timestamp: Date.now(),
-            text: targetNote.progress < 0.70 ? 'TEMPRANO' : 'TARDE',
-            color: '#f59e0b'
+            x,
+            y,
+            timestamp: now,
+            text: evaluation.text,
+            color: evaluation.color
           }
         ]);
-        setStats(s => ({
-          ...s,
-          combo: 0,
-          multiplier: 1,
-          missCount: s.missCount + 1
-        }));
-        return; // REJECT KEYPRESS - DO NOT ADVANCE!
+        commitStats(applyMissedPressStats(statsRef.current, false));
+        return;
       }
 
-      if (charToMatch === targetChar) {
-        // Correct Key Press inside timing window!
-        soundEngine.playKeyPress();
+      // Correct key inside the same window the canvas draws.
+      const judgment = evaluation.judgment;
+      if (!judgment || judgment === 'MISS') return;
 
-        let judgmentType: 'PERFECT' | 'GREAT' | 'GOOD' = 'GOOD';
-        let points = 100;
-        let color = '#10b981'; // Green
+      soundEngine.playKeyPress();
 
-        const diff = Math.abs(targetNote.progress - 1.0);
-        if (diff < 0.12) {
-          judgmentType = 'PERFECT';
-          points = 300;
-          color = '#f59e0b'; // Gold
-        } else if (diff < 0.22) {
-          judgmentType = 'GREAT';
-          points = 200;
-          color = '#06b6d4'; // Cyan
+      const hitNotes = notesRef.current.map(n =>
+        n.id === targetNote.id ? { ...n, hit: true } : n
+      );
+      commitNotes(hitNotes);
+      spawnParticles(x, y, evaluation.color);
+
+      commitStats(applyHitStats(statsRef.current, judgment, evaluation.points));
+
+      const now = Date.now();
+      commitJudgments([
+        ...judgmentsRef.current,
+        {
+          id: `hit-${targetNote.id}-${now}`,
+          type: judgment,
+          x,
+          y,
+          timestamp: now,
+          text: evaluation.text,
+          color: evaluation.color
         }
+      ]);
 
-        // Mark note as hit
-        setNotes(prev =>
-          prev.map(n => (n.id === targetNote.id ? { ...n, hit: true } : n))
-        );
-        spawnParticles(targetNote.x, targetNote.y, color);
-
-        // Update Stats & Combo
-        setStats(s => {
-          const newCombo = s.combo + 1;
-          const newMaxCombo = Math.max(s.maxCombo, newCombo);
-          const newMultiplier = Math.min(4, 1 + Math.floor(newCombo / 10));
-          const earnedScore = points * newMultiplier;
-
-          if (newMultiplier > s.multiplier) {
-            soundEngine.playComboUp(newMultiplier);
-          } else {
-            soundEngine.playHit(judgmentType, newCombo);
-          }
-
-          const newTotal = s.totalLettersTyped + 1;
-          const newCorrect = s.correctLettersTyped + 1;
-          const newAcc = (newCorrect / newTotal) * 100;
-
-          return {
-            ...s,
-            score: s.score + earnedScore,
-            combo: newCombo,
-            maxCombo: newMaxCombo,
-            multiplier: newMultiplier,
-            perfectCount: s.perfectCount + (judgmentType === 'PERFECT' ? 1 : 0),
-            greatCount: s.greatCount + (judgmentType === 'GREAT' ? 1 : 0),
-            goodCount: s.goodCount + (judgmentType === 'GOOD' ? 1 : 0),
-            totalLettersTyped: newTotal,
-            correctLettersTyped: newCorrect,
-            accuracy: newAcc
-          };
-        });
-
-        // Add Judgment Text
-        setJudgments(j => [
-          ...j,
-          {
-            id: `hit-${Date.now()}`,
-            type: judgmentType,
-            x: targetNote.x,
-            y: targetNote.y,
-            timestamp: Date.now(),
-            text: judgmentType,
-            color
-          }
-        ]);
-
-        // Advance Word Progress
-        const nextTypedIndex = currentWord.typedIndex + 1;
-
-        if (nextTypedIndex >= currentWord.text.length) {
-          hasAdvancedRef.current = true;
-          handleWordCompleted(true);
-        } else {
-          const updatedWord = { ...currentWord, typedIndex: nextTypedIndex };
-          setCurrentWord(updatedWord);
-          currentWordRef.current = updatedWord;
-        }
+      // Advance Word Progress
+      const nextTypedIndex = word.typedIndex + 1;
+      if (nextTypedIndex >= word.text.length) {
+        handleWordCompleted();
       } else {
-        // Wrong Key Press / Early press: resets combo & multiplier bar to x1, does NOT lose lives!
-        soundEngine.playHit('MISS');
-        setStats(s => {
-          const newTotal = s.totalLettersTyped + 1;
-          const newAcc = (s.correctLettersTyped / newTotal) * 100;
-
-          return {
-            ...s,
-            combo: 0,
-            multiplier: 1,
-            missCount: s.missCount + 1,
-            totalLettersTyped: newTotal,
-            accuracy: newAcc
-          };
-        });
+        commitWord({ ...word, typedIndex: nextTypedIndex });
       }
     },
-    [gameState, currentWord, notes, handleWordCompleted]
+    [commitNotes, commitWord, commitStats, commitJudgments, spawnParticles, handleWordCompleted]
   );
 
   // Physical Keyboard Listener
@@ -583,6 +549,68 @@ export const App: React.FC = () => {
       animationService.animateMenuEntrance(menuContainerRef.current);
     }
   }, [gameState]);
+
+  // The canvas owns the authoritative layout; the keyboard handler reads it.
+  const handleLayoutChange = useCallback((layout: RhythmLayout) => {
+    layoutRef.current = layout;
+  }, []);
+
+  // Live diagnostics exposed for automated/browser verification.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const probe = {
+      gameState,
+      clockElapsedMs: elapsedPlayMs(clockRef.current, Date.now()),
+      currentWord: currentWord
+        ? { id: currentWord.id, text: currentWord.text, typedIndex: currentWord.typedIndex }
+        : null,
+      noteWordIds: notes.map(n => n.wordId),
+      noteCount: notes.length,
+      judgmentCount: judgments.length,
+      combo: stats.combo,
+      multiplier: stats.multiplier,
+      score: stats.score,
+      missedWordsCount: stats.missedWordsCount,
+      hitWindow: { min: layoutRef.current.hitWindowMin, max: layoutRef.current.hitWindowMax },
+      strikeY: layoutRef.current.strikeY
+    };
+    (window as unknown as { __TYPErushProbe?: unknown }).__TYPErushProbe = probe;
+  }, [gameState, currentWord, notes, judgments, stats]);
+
+  // Programmatic controls for browser-based acceptance checks. These drive the
+  // exact same callbacks as the on-screen buttons, so behaviour cannot diverge.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const control = {
+      pause: pauseGame,
+      resume: resumeGame,
+      toggle: handleTogglePause,
+      restart: startNewGame,
+      goToMenu,
+      /** Forces a whole-word miss through the normal rule path (adds a life). */
+      missWord: () => {
+        if (gameStateRef.current !== 'playing') return;
+        const result = applyMissedWordStats(statsRef.current);
+        commitStats(result.stats);
+        if (result.gameOver) {
+          clearRoundRemnants();
+          setGameState('gameover');
+        } else {
+          wordDeathHandledRef.current = true;
+          pendingAdvanceRef.current = { remainingMs: 20 };
+        }
+      }
+    };
+    (window as unknown as { __TYPErushControl?: unknown }).__TYPErushControl = control;
+  }, [
+    pauseGame,
+    resumeGame,
+    handleTogglePause,
+    startNewGame,
+    goToMenu,
+    commitStats,
+    clearRoundRemnants
+  ]);
 
   return (
     <div className="w-screen h-screen flex flex-col bg-slate-950 text-white font-sans overflow-hidden select-none">
@@ -696,7 +724,7 @@ export const App: React.FC = () => {
             stats={stats}
             settings={settings}
             isPaused={gameState === 'paused'}
-            onTogglePause={() => setGameState(g => (g === 'playing' ? 'paused' : 'playing'))}
+            onTogglePause={handleTogglePause}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onRestart={startNewGame}
           />
@@ -730,6 +758,8 @@ export const App: React.FC = () => {
                   particles={particles}
                   combo={stats.combo}
                   hasMobileKeyboard={settings.showMobileKeyboard}
+                  isPaused={gameState === 'paused'}
+                  onLayoutChange={handleLayoutChange}
                 />
               </div>
 
@@ -771,7 +801,7 @@ export const App: React.FC = () => {
           stats={stats}
           language={settings.language}
           onRestart={startNewGame}
-          onGoToMenu={() => setGameState('menu')}
+          onGoToMenu={goToMenu}
         />
       )}
     </div>

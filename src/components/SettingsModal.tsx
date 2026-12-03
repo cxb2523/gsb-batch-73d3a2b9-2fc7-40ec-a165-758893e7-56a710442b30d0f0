@@ -198,6 +198,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </span>
             <button
               onClick={() => onUpdateSettings({ showMobileKeyboard: !settings.showMobileKeyboard })}
+              data-testid="toggle-touch-keyboard"
               className={`w-10 h-5 sm:w-12 sm:h-6 rounded-full transition-colors relative p-0.5 sm:p-1 ${
                 settings.showMobileKeyboard ? 'bg-amber-500' : 'bg-zinc-800'
               }`}

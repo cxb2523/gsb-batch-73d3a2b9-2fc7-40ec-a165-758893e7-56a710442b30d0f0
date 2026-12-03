@@ -73,6 +73,28 @@ Prueba de tipeo basada en párrafos y mini-textos adaptativos. El juego otorga u
 
 ---
 
+## 🧪 Pruebas y verificación (modo rítmico)
+
+La lógica de ritmo (ventanas de juicio, reloj de pausa, recambio de palabras y
+limpieza de ronda) vive en `src/game/rhythm.ts` y `src/game/rhythmEngine.ts` y se
+comparte entre el canvas, el teclado y las pruebas. No se añadieron dependencias:
+las pruebas usan el runner nativo de Node (`node:test`).
+
+```bash
+npm test                      # 42 pruebas unitarias/integración (node:test)
+npm run dev                   # servidor de desarrollo en http://localhost:5173
+npm run verify:browser        # verificación headless (Chrome CDP) del flujo completo
+npm run verify:mobile         # verificación del teclado virtual y la línea de impacto móvil
+```
+
+Las pruebas cubren: recambio de palabra (notas viejas descartadas, nuevas generadas
+arriba), pausa (caída/juicio/reloj congelados y reanudación sin contar el tiempo
+pausado), reinicio/menú (notas, juicios, partículas y combo limpiados) y la
+consistencia de la ventana de juicio con la línea de impacto (escritorio 72 %,
+móvil 50 %).
+
+---
+
 <div align="center">
   <sub>Desarrollado con pasión para llevar la agilidad de tipeo al siguiente nivel ⚡</sub>
 </div>

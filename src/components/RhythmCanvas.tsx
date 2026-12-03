@@ -1,5 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import type { NoteNode, HitJudgment, Particle } from '../types/game';
+import {
+  RHYTHM_LANES,
+  computeRhythmLayout,
+  noteScreenPosition,
+  type RhythmLayout
+} from '../game/rhythm';
 
 interface RhythmCanvasProps {
   notes: NoteNode[];
@@ -7,6 +13,10 @@ interface RhythmCanvasProps {
   particles: Particle[];
   combo: number;
   hasMobileKeyboard?: boolean;
+  /** When true, judgment feedback freezes instead of ageing out. */
+  isPaused?: boolean;
+  /** Publishes the shared layout so the keyboard judge uses the same geometry. */
+  onLayoutChange?: (layout: RhythmLayout) => void;
 }
 
 export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
@@ -14,9 +24,17 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
   judgments,
   particles,
   combo,
-  hasMobileKeyboard = false
+  hasMobileKeyboard = false,
+  isPaused = false,
+  onLayoutChange
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastLayoutKeyRef = useRef<string>('');
+  const onLayoutChangeRef = useRef(onLayoutChange);
+  onLayoutChangeRef.current = onLayoutChange;
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
+  const pauseStartWallRef = useRef<number | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -36,10 +54,19 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
       ctx.clearRect(0, 0, width, height);
 
-      // Strike Line parameters - set at 50% height if mobile keyboard is visible, else 72%
-      const strikeY = height * (hasMobileKeyboard ? 0.50 : 0.72);
-      const numLanes = 4;
-      const laneWidth = width / (numLanes + 1);
+      // Single shared layout: strike line, lanes, ring size and hit window all
+      // come from computeRhythmLayout so input and rendering cannot drift.
+      const layout = computeRhythmLayout(width, height, hasMobileKeyboard);
+      const strikeY = layout.strikeY;
+      const numLanes = RHYTHM_LANES;
+      const laneWidth = layout.laneWidth;
+
+      // Publish only when the geometry actually changes (size / keyboard state).
+      const layoutKey = `${width}x${height}:${hasMobileKeyboard ? 'k' : 'd'}`;
+      if (layoutKey !== lastLayoutKeyRef.current) {
+        lastLayoutKeyRef.current = layoutKey;
+        onLayoutChangeRef.current?.(layout);
+      }
 
       // 4 Lane Themes for Falling Letter Circles (Soft, matte non-neon colors)
       const LANE_THEMES = [
@@ -94,8 +121,8 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       }
 
       // 2. Draw Horizontal Strike Line & Target Rings (Responsive sizing for Mobile)
-      const isMobileScreen = width < 640 || hasMobileKeyboard;
-      const ringRadius = isMobileScreen ? 20 : 30;
+      const isMobileScreen = layout.isMobileScreen;
+      const ringRadius = layout.ringRadius;
       const coffeeStrokeColor = '#A88267';
       const coffeeGlowColor = 'rgba(168, 130, 103, 0.5)';
 
@@ -145,12 +172,13 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx.shadowBlur = 0;
       }
 
-      // Calculate node screen positions
+      // Calculate node screen positions from the shared layout (progress 1 ===
+      // exactly the strike line, matching the keyboard hit window).
       const activeNotes = notes.filter(n => !n.hit);
       activeNotes.forEach(note => {
-        const laneX = (note.laneIndex + 1) * laneWidth;
-        note.x = laneX;
-        note.y = note.progress * strikeY;
+        const pos = noteScreenPosition(note.laneIndex, note.progress, layout);
+        note.x = pos.x;
+        note.y = pos.y;
       });
 
       // 3. Draw Connecting Path Line between consecutive nodes
@@ -228,9 +256,23 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       });
 
       // 6. Draw Judgment Feedback Texts (PERFECT, GREAT, MISS)
-      const now = Date.now();
+      // While paused, feedback ages against the wall time at which the pause
+      // began, so it stays visually frozen. App shifts its timestamps forward
+      // by the same paused duration on resume, keeping the age continuous.
+      const rawNow = Date.now();
+      if (isPausedRef.current) {
+        if (pauseStartWallRef.current === null) {
+          pauseStartWallRef.current = rawNow;
+        }
+      } else {
+        pauseStartWallRef.current = null;
+      }
+      const now = isPausedRef.current && pauseStartWallRef.current !== null
+        ? pauseStartWallRef.current
+        : rawNow;
+
       judgments.forEach(j => {
-        const age = (now - j.timestamp) / 1000;
+        const age = Math.max(0, (now - j.timestamp) / 1000);
         if (age < 0.8) {
           const alpha = 1 - age / 0.8;
           const yOffset = age * 50;

@@ -64,12 +64,14 @@ export const HUD: React.FC<HUDProps> = ({
         <div className="flex items-center gap-1 bg-zinc-900/90 border border-zinc-800 rounded-full px-2 py-1">
           <button
             onClick={onTogglePause}
+            data-testid="hud-pause"
             className="p-1 rounded-full text-zinc-300 hover:text-white active:scale-95"
           >
             {isPaused ? <Play className="w-4 h-4 text-amber-500 fill-amber-500" /> : <Pause className="w-4 h-4" />}
           </button>
           <button
             onClick={onRestart}
+            data-testid="hud-restart"
             className="p-1 rounded-full text-zinc-300 hover:text-amber-400 active:scale-95"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -141,6 +143,7 @@ export const HUD: React.FC<HUDProps> = ({
         <div className="pointer-events-auto flex items-center gap-2 bg-black/90 border border-zinc-800 rounded-full px-3.5 py-2 backdrop-blur-md shadow-2xl">
           <button
             onClick={onTogglePause}
+            data-testid="hud-pause"
             className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-300 hover:text-white transition-colors"
           >
             {isPaused ? <Play className="w-5 h-5 text-amber-500 fill-amber-500" /> : <Pause className="w-5 h-5" />}
@@ -148,6 +151,7 @@ export const HUD: React.FC<HUDProps> = ({
 
           <button
             onClick={onRestart}
+            data-testid="hud-restart"
             className="p-1.5 rounded-full hover:bg-zinc-800 text-zinc-300 hover:text-amber-400 transition-colors"
           >
             <RefreshCw className="w-5 h-5" />

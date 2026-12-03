@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Spectrum drive check</title>
+  <style> body { font-family: monospace; } </style>
+</head>
+
+<body>
+  <pre id="results">running</pre>
+  <audio id="sound"></audio>
+  <input type="file" id="audioInput"/>
+
+  <script src="../vendor/three.min.js"></script>
+  <script src="../vendor/OrbitControls.js"></script>
+  <script src="../vendor/dat.gui.min.js"></script>
+  <script src="../main.js"></script>
+  <script>
+  // Verifies the spectrum -> mesh path end to end without real audio output:
+  // after a file is loaded, override analyser.getByteFrequencyData to feed a
+  // known spectrum and assert vertex heights react to it.
+  (function () {
+    const out = document.getElementById("results");
+    let failures = 0;
+    function assert(cond, msg) {
+      const line = document.createElement("div");
+      line.textContent = (cond ? "PASS " : "FAIL ") + msg;
+      line.style.color = cond ? "#6f6" : "#f66";
+      if (!cond) failures++;
+      out.appendChild(line);
+    }
+
+    function makeWavFile(freq) {
+      const sampleRate = 22050, n = sampleRate;
+      const buffer = new ArrayBuffer(44 + n * 2);
+      const view = new DataView(buffer);
+      function ws(o, s) { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); }
+      ws(0, "RIFF"); view.setUint32(4, 36 + n * 2, true); ws(8, "WAVE"); ws(12, "fmt ");
+      view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true); view.setUint16(34, 16, true); ws(36, "data");
+      view.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) view.setInt16(44 + i * 2, Math.sin(2 * Math.PI * freq * i / sampleRate) * 0x4 * 0x1fff, true);
+      return new File([buffer], "tone.wav", { type: "audio/wav" });
+    }
+
+    function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+    async function run() {
+      const soundEl = document.getElementById("sound");
+      window.visualizerTest.selectFile(makeWavFile(440));
+      await new Promise(function (resolve) {
+        soundEl.addEventListener("loadeddata", resolve, { once: true });
+        setTimeout(resolve, 3000); // don't hang if the event order differs
+      });
+      const s0 = window.visualizerTest.getState();
+      assert(s0.soundDataArrayLength === 512, "file loaded — 512-bin spectrum array exists");
+
+      // Override the analyser feed: silence, then a loud signal.
+      let level = 0;
+      analyser.getByteFrequencyData = function (arr) {
+        for (let i = 0; i < arr.length; i++) arr[i] = level;
+      };
+
+      const visual = scene.children.filter(function (c) { return c.type === "Group"; })[0];
+      const firstLine = visual.children.filter(function (c) { return c.type === "Line"; })[0];
+
+      level = 0;
+      renderFrame(); // exactly what requestAnimationFrame would call each frame
+      const quietTopY = firstLine.geometry.vertices[firstLine.geometry.vertices.length - 1].y;
+
+      level = 255;
+      renderFrame();
+      const loudTopY = firstLine.geometry.vertices[firstLine.geometry.vertices.length - 1].y;
+
+      assert(quietTopY === 0, "silence drives spring top vertex to y=0 (got " + quietTopY + ")");
+      assert(loudTopY > quietTopY, "loud spectrum raises spring top vertex (quiet=" + quietTopY + ", loud=" + loudTopY.toFixed(2) + ")");
+
+      // Segments must scale with the same sample.
+      const firstSeg = visual.children.filter(function (c) { return c.type === "Mesh"; })[0];
+      renderFrame();
+      const loudScale = firstSeg.scale.x;
+      level = 0;
+      renderFrame();
+      const quietScale = firstSeg.scale.x;
+      assert(loudScale > quietScale, "segment scale reacts to spectrum (loud=" + loudScale.toFixed(3) + ", quiet=" + quietScale.toFixed(3) + ")");
+
+      document.title = failures === 0 ? "ALL TESTS PASSED" : "TEST FAILURE";
+      document.body.setAttribute("data-result", failures === 0 ? "PASS" : "FAIL");
+      const h = document.createElement("h2");
+      h.textContent = document.title;
+      out.insertBefore(h, out.firstChild);
+    }
+    run().catch(function (err) {
+      failures++;
+      const d = document.createElement("div");
+      d.textContent = "FAIL harness: " + err.message;
+      out.appendChild(d);
+      document.title = "TEST FAILURE";
+      document.body.setAttribute("data-result", "FAIL");
+    });
+  })();
+  </script>
+</body>
+
+</html>

@@ -1,0 +1,25 @@
+<!DOCTYPE html><html><body><pre id="r">probe</pre><audio id="sound"></audio><input type="file" id="audioInput"/>
+<script src="../vendor/three.min.js"></script><script src="../vendor/OrbitControls.js"></script><script src="../vendor/dat.gui.min.js"></script><script src="../main.js"></script>
+<script>
+function delay(ms){return new Promise(r=>setTimeout(r,ms));}
+async function run(){
+  const r=document.getElementById("r");
+  const before=window.visualizerTest.getState();
+  // Drive the REAL dat.GUI controllers: setValue() updates the bound object
+  // and fires the onChange listeners exactly like dragging a slider.
+  numSamplesController.setValue(128);
+  nodesPerLineController.setValue(40);
+  segBaseRadiusController.setValue(25);
+  segBrightnessController.setValue(70);
+  await delay(100); // all four onChange calls coalesce into one rebuild
+  const after=window.visualizerTest.getState();
+  const ok = after.springsCount===128 && after.segmentsCount===128 &&
+             after.effectiveNodesPerLine===40 && after.visualRebuilds===before.visualRebuilds+1 &&
+             after.mountedVisualGroups===1;
+  r.textContent="beforeRebuilds="+before.visualRebuilds+" afterRebuilds="+after.visualRebuilds+
+    " springs="+after.springsCount+" nodes="+after.effectiveNodesPerLine+" groups="+after.mountedVisualGroups;
+  document.title = ok ? "ALL TESTS PASSED" : "TEST FAILURE";
+  document.body.setAttribute("data-result", ok ? "PASS":"FAIL");
+}
+run();
+</script></body></html>

@@ -129,85 +129,170 @@ let f3 = gui.addFolder('Segments');
 let segBrightnessController = f3.add(segments,'segBrightness',0,100).name("Brightness");
 let segBaseRadiusController = f3.add(segments,'segBaseRadius',0,100).name("Radius");
 
-//Declaring the controllers which trigger reset of the visualisers arrays.
-numSamplesController.onChange(function(val) {
-  resetArrays();
-});
-nodesPerLineController.onChange(function(val) {
-  resetArrays();
-});
-segBrightnessController.onChange(function(val) {
-  resetArrays();
-});
-segBaseRadiusController.onChange(function(val) {
-  resetArrays();
-});
+// Diagnostic counters, also used by tests/verify.html.
+const stats = {
+  mediaElementSourcesCreated: 0,
+  chainBuilds: 0,
+  chainTeardowns: 0,
+  connectCalls: 0,
+  disconnectCalls: 0,
+  visualRebuilds: 0,
+  disposedGeometries: 0,
+  disposedMaterials: 0,
+  framesRendered: 0
+};
 
-//Code begins for WebAudioAPI.
-let context = new (window.AudioContext || window.webkitAudioContext)();
-let analyser = context.createAnalyser();
-let soundDataArray;
+// ---------------------------------------------------------------------------
+// WebAudioAPI — re-entrant audio analysis chain.
+//
+// Invariant: at any moment there is exactly ONE active chain
+//   mediaElementSource -> analyser -> audioContext.destination
+// for the single <audio> element. A MediaElementAudioSourceNode can only be
+// created once per media element (a second createMediaElementSource call
+// throws InvalidStateError), so the node is cached and reused; only its
+// connections are torn down and rebuilt when a new file is chosen.
+// ---------------------------------------------------------------------------
+let audioContext = null;
+let analyser = null;
+let mediaElementSource = null;
+let soundDataArray; // stays undefined until the first successful file load
+let chainConnected = false;
 
 const MAX_SOUND_VALUE = 256;
 
-//When the user chooses audio to visualise, this function is called.
-//It starts playing the music, hides the input, and calls createAudioObjects.
-audioInput.onchange = function() {
-  let sound = document.getElementById("sound");
-  let reader = new FileReader();
-  reader.onload = function(e) {
-    sound.src = this.result;
-    sound.controls = true;
-    sound.play();
-  };
-  reader.readAsDataURL(this.files[0]);
-  createAudioObjects();
-  document.getElementById('audioInput').style.visibility = 'hidden';
-  document.getElementById('audioInputLabel').style.visibility = 'hidden';
-};
-
-//Connects the audio source to the analyser and creating a suitably sized array to hold the frequency data.
-function createAudioObjects() {
-  source = context.createMediaElementSource(document.getElementById("sound"));
-  source.connect(analyser);
-  analyser.connect(context.destination);
-  analyser.fftSize = 1024; //128, 256, 512, 1024 and 2048 are valid values.
-  let bufferLength = analyser.frequencyBinCount;
-  soundDataArray = new Uint8Array(bufferLength);
+// Disconnects every node of the previous round's analysis chain.
+// Never throws: disconnect() on an unconnected node would raise.
+function teardownAudioChain() {
+  if (mediaElementSource) {
+    try { mediaElementSource.disconnect(); stats.disconnectCalls++; } catch (e) { /* already disconnected */ }
+  }
+  if (analyser) {
+    try { analyser.disconnect(); stats.disconnectCalls++; } catch (e) { /* already disconnected */ }
+  }
+  chainConnected = false;
+  stats.chainTeardowns++;
 }
+
+// (Re)builds the analysis chain for the given <audio> element.
+// On failure nothing from the previous round is touched, so the previously
+// playing file and its soundDataArray remain fully usable.
+function ensureAudioChain(soundElement) {
+  if (!audioContext) {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    analyser = audioContext.createAnalyser();
+    analyser.fftSize = 1024; //128, 256, 512, 1024 and 2048 are valid values.
+    soundDataArray = new Uint8Array(analyser.frequencyBinCount);
+  }
+
+  if (!mediaElementSource) {
+    // Exactly one source node per media element for the page's lifetime.
+    mediaElementSource = audioContext.createMediaElementSource(soundElement);
+    stats.mediaElementSourcesCreated++;
+  }
+
+  // Release the previous round's connections before wiring the new chain.
+  teardownAudioChain();
+
+  mediaElementSource.connect(analyser);
+  stats.connectCalls++;
+  analyser.connect(audioContext.destination);
+  stats.connectCalls++;
+  chainConnected = true;
+  stats.chainBuilds++;
+}
+
+// Shared by the <input type=file> change handler and the test harness.
+// Returns true when the new file was accepted; false on any failure,
+// in which case the previous playback/analysis state is untouched.
+function handleAudioFile(file) {
+  const sound = document.getElementById("sound");
+
+  // Build the chain BEFORE swapping the media URL. If this throws (e.g.
+  // audio hardware unavailable), soundDataArray and playback stay as they were.
+  try {
+    ensureAudioChain(sound);
+  } catch (err) {
+    console.error("Audio chain rebuild failed; keeping previous playback state:", err);
+    return false;
+  }
+
+  const previousUrl = (sound.src && sound.src.indexOf("blob:") === 0) ? sound.src : null;
+  const objectUrl = URL.createObjectURL(file);
+  sound.src = objectUrl;
+  sound.controls = true;
+
+  sound.addEventListener("error", function onError() {
+    sound.removeEventListener("error", onError);
+    // New file is unplayable: roll the element back to the previous file.
+    if (previousUrl) {
+      sound.src = previousUrl;
+      sound.play().catch(function () { /* user can press play manually */ });
+    }
+    URL.revokeObjectURL(objectUrl);
+  }, { once: true });
+
+  sound.addEventListener("loadeddata", function onLoaded() {
+    sound.removeEventListener("loadeddata", onLoaded);
+    // New file decodes fine — the old blob is no longer needed.
+    if (previousUrl) URL.revokeObjectURL(previousUrl);
+  }, { once: true });
+
+  if (audioContext.state === "suspended") {
+    audioContext.resume().catch(function () { /* autoplay policy: play() below will surface the error */ });
+  }
+  sound.play().catch(function (err) {
+    console.error("Audio playback failed:", err);
+  });
+  return true;
+}
+
+//When the user chooses audio to visualise, this function is called.
+const audioInputEl = document.getElementById("audioInput");
+audioInputEl.addEventListener("change", function () {
+  // A cancelled picker fires change with no files — leave everything alone.
+  if (!this.files || this.files.length === 0) {
+    return;
+  }
+  handleAudioFile(this.files[0]);
+  // Reset so selecting the SAME file again still fires "change".
+  this.value = "";
+});
 
 //Returns the overall average sound of the soundDataArray, normalized between 0 and 1;
 function getAverageOfDataArray(soundDataArray){
+  if (!soundDataArray || soundDataArray.length === 0) return 0;
   let sum = 0;
   for (let i = 0; i < soundDataArray.length; i++){
     sum += soundDataArray[i];
   }
   let average = sum / soundDataArray.length;
-  return average / MAX_SOUND_VALUE; 
+  return average / MAX_SOUND_VALUE;
 }
 
 //Returns the average of a small sample of the array. Index declares which sample you want, ideal for iteration.
 function getSampleOfSoundData(index, noSampleSections, soundDataArray){
-  let sampleSize = Math.floor((soundDataArray.length/2) / noSampleSections); 
+  if (!soundDataArray || soundDataArray.length === 0 || noSampleSections <= 0) return 0;
+  let sampleSize = Math.floor((soundDataArray.length/2) / noSampleSections);
+  if (sampleSize <= 0) return 0;
   //Note division by 2. I think I accidently initalize the soundDataArray as twice as long as it needs to be?
-  let minBound = index * sampleSize; 
+  let minBound = index * sampleSize;
   let maxBound = (index + 1) * sampleSize;
   let sum = 0;
-  
+
   for (let i = minBound; i < maxBound; i++){
     sum += soundDataArray[i];
   }
   let average = sum / sampleSize;
-  
+
   return average / MAX_SOUND_VALUE;
 }
 
-//Code begins for THREE js scene setup.
+// ---------------------------------------------------------------------------
+// THREE js scene setup.
+// ---------------------------------------------------------------------------
 let scene = new THREE.Scene();
 let camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-let controls = new THREE.OrbitControls(camera); 
-//Note that I use a customised THREE.OrbitControls class, which can be found at https://codepen.io/jhancock532/pen/VdLmvN
-//I commented out the line event.preventDefault(); in the mouse down function, fixing select preset for the dat.GUI (See line 661)
+let controls = new THREE.OrbitControls(camera);
 controls.dampingFactor = 0.1;
 controls.rotateSpeed = 0.005;
 controls.target = new THREE.Vector3(0,10,0);
@@ -224,84 +309,47 @@ camera.position.z = 0;
 camera.position.y = 60;
 controls.update();
 
-//Creation of the geometry, material and line arrays
-let springMaterialArray = []; 
-let springGeometryArray = [];
-let springsArray = [];
-let segmentGeometryArray = [];
-let segmentMaterialArray = [];
-let segmentsArray = [];
-setUpAllArrays();
+// The skybox is created once and never participates in visual rebuilds.
 createSkybox();
 
 //Makes a subtle grey background.
 function createSkybox(){
   let sphereBox = new THREE.SphereGeometry( 500, 32, 32 );
-  let sphereMaterial = new THREE.MeshBasicMaterial( {color: 0x111111, side: 2} );
+  let sphereMaterial = new THREE.MeshBasicMaterial( {color: 0x111111, side: THREE.DoubleSide} );
   let sphere = new THREE.Mesh( sphereBox, sphereMaterial );
+  sphere.name = "skybox";
   scene.add( sphere );
 }
 
-//Creates all the geometries, materials and meshes, properties of which are animated later.
-function setUpAllArrays() {
-  for (let i = 0; i < springs.numSamples; i++){
-    segmentGeometryArray.push(new THREE.CircleGeometry(segments.segBaseRadius, 64, i*2*Math.PI/springs.numSamples, 2*Math.PI/springs.numSamples));
-    springGeometryArray.push(new THREE.Geometry()); //Vertices are added iteratively.
-    
-    springMaterialArray.push(new THREE.LineBasicMaterial({
-	    color: getRainbowColour(i,springs.numSamples, 50)
-    }));
-    
-    segmentMaterialArray.push(new THREE.MeshBasicMaterial( {
-      color: getRainbowColour(i,springs.numSamples, segments.segBrightness), 
-      side: 2
-    }));
-    
-    let XBaseline = getSpiralPosition("X",i);
-    let ZBaseline = getSpiralPosition("Z",i);
-    //The height (y value) of the vertices is determined by audio data, so we don't have to worry about it here.
-    for (let j = 0; j < springs.nodesPerLine; j++){
-      springGeometryArray[i].vertices.push(new THREE.Vector3(XBaseline, 0, ZBaseline));
-    }
-    
-    //Combine together the geometry and material to create the mesh, store this in the global array.
-    springsArray.push(new THREE.Line( springGeometryArray[i], springMaterialArray[i]));
-    segmentsArray.push(new THREE.Mesh(segmentGeometryArray[i], segmentMaterialArray[i]));
-    segmentsArray[i].rotateX( Math.PI / 2 ); //A circle is initally created in the wrong plane, so we rotate it here.
-    //We add the contents of the global arrays into the scene.
-    scene.add(springsArray[i]); 
-    scene.add(segmentsArray[i]);
-  }
+// The currently mounted visual: a Group plus every geometry/material/mesh it
+// owns. Animation frames may only ever touch this single, complete object.
+let currentVisual = null;
+let rebuildScheduled = false;
+
+// GUI values can be fractional (presets such as "Flower") or zero (slider
+// minimum). Everything downstream needs positive integer sample counts.
+function resolveVisualConfig() {
+  return {
+    numSamples: Math.max(1, Math.min(256, Math.round(springs.numSamples))),
+    nodesPerLine: Math.max(1, Math.min(300, Math.round(springs.nodesPerLine))),
+    springPhase: springs.springPhase,
+    springHeight: springs.springHeight,
+    inOutScale: spiral.inOutScale,
+    spiralPhase: spiral.phase,
+    segBrightness: Math.max(0, Math.min(100, segments.segBrightness)),
+    segBaseRadius: Math.max(0, Math.min(100, segments.segBaseRadius))
+  };
 }
 
 //A small mathematical function to give X and Z coords of a spiral.
-function getSpiralPosition(axis, i){
-  let t = 1.5 + i*Math.PI*spiral.phase/(springs.numSamples); 
+function getSpiralPosition(axis, i, cfg){
+  let t = 1.5 + i*Math.PI*cfg.spiralPhase/(cfg.numSamples);
   //1.5 is an offset to stop a spiral being created at 0,0.
   if (axis == "X"){
-    return t * spiral.inOutScale * Math.cos(t);
+    return t * cfg.inOutScale * Math.cos(t);
   } else {
-    return t * spiral.inOutScale * Math.sin(t);
+    return t * cfg.inOutScale * Math.sin(t);
   }
-}
-
-//Creates a clean slate and repopulates all arrays with new values. Resets the scene as well, while creating a new skybox.
-function resetArrays() {
-  springMaterialArray = [];
-  springGeometryArray = [];
-  springsArray = [];
-  segmentGeometryArray = [];
-  segmentMaterialArray = [];
-  segmentsArray = [];
-  
-  //Code to remove all children from a scene.
-  for(var i = scene.children.length - 1; i >= 0; i--){
-     obj = scene.children[i];
-     scene.remove(obj);
-  }
-  
-  createSkybox();
-  setUpAllArrays();
 }
 
 //Returns a rainbow spectrum when iterated through with i, going from 0 to maxValue, with brightness as specified.
@@ -309,55 +357,244 @@ function getRainbowColour(i, maxValue, brightness){
   return new THREE.Color("hsl("+(i*359)/maxValue+", 100%, "+String(Math.floor(brightness))+"%)");
 }
 
+// Builds a complete, self-consistent set of visuals for cfg.
+// Throwing here (e.g. context loss) leaves the scene untouched because the
+// returned object is only swapped in by the caller after success.
+function buildVisualObjects(cfg) {
+  const group = new THREE.Group();
+  const springMaterialArray = [];
+  const springGeometryArray = [];
+  const springsArray = [];
+  const segmentGeometryArray = [];
+  const segmentMaterialArray = [];
+  const segmentsArray = [];
+
+  try {
+    for (let i = 0; i < cfg.numSamples; i++){
+      segmentGeometryArray.push(new THREE.CircleGeometry(cfg.segBaseRadius, 64, i*2*Math.PI/cfg.numSamples, 2*Math.PI/cfg.numSamples));
+      springGeometryArray.push(new THREE.Geometry()); //Vertices are added iteratively.
+
+      springMaterialArray.push(new THREE.LineBasicMaterial({
+        color: getRainbowColour(i, cfg.numSamples, 50)
+      }));
+
+      segmentMaterialArray.push(new THREE.MeshBasicMaterial( {
+        color: getRainbowColour(i, cfg.numSamples, cfg.segBrightness),
+        side: THREE.DoubleSide
+      }));
+
+      let XBaseline = getSpiralPosition("X", i, cfg);
+      let ZBaseline = getSpiralPosition("Z", i, cfg);
+      //The height (y value) of the vertices is determined by audio data, so we don't have to worry about it here.
+      for (let j = 0; j < cfg.nodesPerLine; j++){
+        springGeometryArray[i].vertices.push(new THREE.Vector3(XBaseline, 0, ZBaseline));
+      }
+
+      //Combine together the geometry and material to create the mesh, store this in the global array.
+      let springLine = new THREE.Line(springGeometryArray[i], springMaterialArray[i]);
+      let segmentMesh = new THREE.Mesh(segmentGeometryArray[i], segmentMaterialArray[i]);
+      segmentMesh.rotateX( Math.PI / 2 ); //A circle is initally created in the wrong plane, so we rotate it here.
+      group.add(springLine);
+      group.add(segmentMesh);
+      springsArray.push(springLine);
+      segmentsArray.push(segmentMesh);
+    }
+  } catch (err) {
+    // Don't leak GPU resources from a half-built visual on failure.
+    springGeometryArray.forEach(function (g) { g.dispose(); stats.disposedGeometries++; });
+    segmentGeometryArray.forEach(function (g) { g.dispose(); stats.disposedGeometries++; });
+    springMaterialArray.forEach(function (m) { m.dispose(); stats.disposedMaterials++; });
+    segmentMaterialArray.forEach(function (m) { m.dispose(); stats.disposedMaterials++; });
+    throw err;
+  }
+
+  return {
+    group: group,
+    config: cfg,
+    springMaterialArray: springMaterialArray,
+    springGeometryArray: springGeometryArray,
+    springsArray: springsArray,
+    segmentGeometryArray: segmentGeometryArray,
+    segmentMaterialArray: segmentMaterialArray,
+    segmentsArray: segmentsArray
+  };
+}
+
+// Releases GPU resources held by a visual that has left the scene.
+function disposeVisualObjects(visual) {
+  visual.springGeometryArray.forEach(function (g) { g.dispose(); stats.disposedGeometries++; });
+  visual.segmentGeometryArray.forEach(function (g) { g.dispose(); stats.disposedGeometries++; });
+  visual.springMaterialArray.forEach(function (m) { m.dispose(); stats.disposedMaterials++; });
+  visual.segmentMaterialArray.forEach(function (m) { m.dispose(); stats.disposedMaterials++; });
+}
+
+// Clean rebuild: build the whole new visual first, then atomically swap it in
+// and only afterwards remove + dispose the previous one. requestAnimationFrame
+// callbacks run between tasks, never inside this function, so no frame can see
+// a half-cleared scene or arrays that don't match springs.numSamples.
+function rebuildVisuals() {
+  const cfg = resolveVisualConfig();
+  const next = buildVisualObjects(cfg); // throws -> currentVisual stays intact
+  const previous = currentVisual;
+
+  scene.add(next.group);
+  currentVisual = next;
+
+  if (previous) {
+    scene.remove(previous.group);
+    disposeVisualObjects(previous);
+  }
+  stats.visualRebuilds++;
+}
+
+// dat.GUI fires one onChange per changed controller; applying a preset fires
+// several in a row. Coalesce them into one rebuild on the next task so
+// rapid preset switching can never interleave partial rebuilds. A macrotask
+// (setTimeout 0) is used rather than a microtask so the rebuild is also
+// serviced under headless virtual-time test runs.
+function scheduleVisualRebuild() {
+  if (rebuildScheduled) return;
+  rebuildScheduled = true;
+  setTimeout(function () {
+    rebuildScheduled = false;
+    rebuildVisuals();
+  }, 0);
+}
+
+//Declaring the controllers which trigger reset of the visualisers arrays.
+numSamplesController.onChange(function () { scheduleVisualRebuild(); });
+nodesPerLineController.onChange(function () { scheduleVisualRebuild(); });
+segBrightnessController.onChange(function () { scheduleVisualRebuild(); });
+segBaseRadiusController.onChange(function () { scheduleVisualRebuild(); });
+
+// Initial, fully consistent visual.
+rebuildVisuals();
+
 //Code to animate the visualisation begins.
 function updateMeshes(){
+  const visual = currentVisual;
+  if (!visual) return; // no visual mounted (e.g. rebuild failed): nothing safe to touch
+  const cfg = visual.config;
+
   let volumeBoost = 0; //VolumeBoost is used to speed up the segments spinning.
-  if ((soundDataArray === undefined) == false) {
+  if (soundDataArray) {
     volumeBoost = getAverageOfDataArray(soundDataArray);
   }
-  
-  for (let i = 0; i < springs.numSamples; i++){
+
+  // Iterate over the ACTUAL mounted array lengths, never over the raw GUI
+  // numbers, and bound every index by the arrays that back it.
+  const count = Math.min(
+    visual.springsArray.length,
+    visual.segmentsArray.length,
+    cfg.numSamples
+  );
+
+  for (let i = 0; i < count; i++){
     let sampleLevel = 1;
-    
+
     //Carefully access the soundDataArray, as it doesn't exist until the user selects a sound file.
-    if ((soundDataArray === undefined) == false) {
-      sampleLevel = getSampleOfSoundData(i, springs.numSamples, soundDataArray);
+    if (soundDataArray) {
+      sampleLevel = getSampleOfSoundData(i, count, soundDataArray);
     }
-    
-    //Update the springs. 
-    for (let j = 0; j < springs.nodesPerLine; j++){
+
+    //Update the springs.
+    const geometry = visual.springsArray[i].geometry;
+    const vertexCount = Math.min(geometry.vertices.length, cfg.nodesPerLine);
+    const XBaseline = getSpiralPosition("X", i, cfg);
+    const ZBaseline = getSpiralPosition("Z", i, cfg);
+
+    for (let j = 0; j < vertexCount; j++){
       //Wave factor is a simple trig representation of a circle. You could make this any lissajous figure.
       //It's the amount the line point is offset by from the center line in the middle in of the spring.
-      let waveFactorOne = Math.sin(Math.PI*springs.springPhase*(j/springs.nodesPerLine)) - 0.5;
-      let waveFactorTwo = Math.cos(Math.PI*springs.springPhase*(j/springs.nodesPerLine)) - 0.5;
+      let waveFactorOne = Math.sin(Math.PI*cfg.springPhase*(j/cfg.nodesPerLine)) - 0.5;
+      let waveFactorTwo = Math.cos(Math.PI*cfg.springPhase*(j/cfg.nodesPerLine)) - 0.5;
 
-      let XBaseline = getSpiralPosition("X",i);
-      let ZBaseline = getSpiralPosition("Z",i);
-      
-      springsArray[i].geometry.vertices[j] = new THREE.Vector3( 
-        XBaseline+waveFactorOne, 
-        sampleLevel*springs.springHeight*(j/springs.nodesPerLine),
-        ZBaseline+waveFactorTwo);
+      geometry.vertices[j].set(
+        XBaseline+waveFactorOne,
+        sampleLevel*cfg.springHeight*(j/cfg.nodesPerLine),
+        ZBaseline+waveFactorTwo
+      );
     }
-    springsArray[i].geometry.verticesNeedUpdate = true; 
+    geometry.verticesNeedUpdate = true;
     //This line is vital for animation of updated geometries.
-   
+
     //Update the segments.
-    segmentsArray[i].scale.set(0.01+sampleLevel,0.01+sampleLevel,1);
-    segmentsArray[i].rotateZ(0.003+0.01*volumeBoost);
+    visual.segmentsArray[i].scale.set(0.01+sampleLevel,0.01+sampleLevel,1);
+    visual.segmentsArray[i].rotateZ(0.003+0.01*volumeBoost);
     //In this case, we have transformed on the mesh directly, so it knows to update already.
   }
 }
 
-function animate() {
-	requestAnimationFrame(animate);
+function renderFrame() {
   controls.update();
   //Update the soundDataArray with the new wave frequency.
-  if((soundDataArray === undefined) == false){
+  if (soundDataArray && analyser){
     analyser.getByteFrequencyData(soundDataArray);
   }
   updateMeshes();
-	renderer.render(scene, camera);
+  renderer.render(scene, camera);
+  stats.framesRendered++;
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  renderFrame();
 }
 
 animate();
+
+// Test/verification API used by tests/verify.html and manual console checks.
+window.visualizerTest = {
+  // File handling -----------------------------------------------------------
+  selectFile: function (file) { return handleAudioFile(file); },
+  cancelSelection: function () {
+    const input = document.getElementById("audioInput");
+    input.value = "";
+    input.dispatchEvent(new Event("change"));
+  },
+  // Preset handling ---------------------------------------------------------
+  // Applies the same parameter bundles the dat.GUI presets use, then lets the
+  // coalesced rebuild run (the real GUI onChange path does exactly this).
+  applyPresetBundle: function (bundle) {
+    if (bundle[0]) Object.assign(springs, bundle[0]);
+    if (bundle[1]) Object.assign(spiral, bundle[1]);
+    if (bundle[2]) Object.assign(segments, bundle[2]);
+    scheduleVisualRebuild();
+  },
+  rebuildNow: rebuildVisuals,
+  flushRebuild: function () { return new Promise(function (resolve) { setTimeout(resolve, 5); }); },
+  nextFrames: function (n) {
+    return new Promise(function (resolve) {
+      function tick() {
+        if (--n <= 0) resolve(); else requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    });
+  },
+  getState: function () {
+    const v = currentVisual;
+    return {
+      rawNumSamples: springs.numSamples,
+      effectiveNumSamples: v ? v.config.numSamples : 0,
+      effectiveNodesPerLine: v ? v.config.nodesPerLine : 0,
+      springsCount: v ? v.springsArray.length : 0,
+      segmentsCount: v ? v.segmentsArray.length : 0,
+      groupChildren: v ? v.group.children.length : 0,
+      mountedVisualGroups: scene.children.filter(function (c) { return c.type === "Group"; }).length,
+      skyboxPresent: scene.children.some(function (c) { return c.name === "skybox"; }),
+      soundDataArrayDefined: typeof soundDataArray !== "undefined",
+      soundDataArrayLength: soundDataArray ? soundDataArray.length : 0,
+      sourceCreated: stats.mediaElementSourcesCreated === 1,
+      mediaElementSourcesCreated: stats.mediaElementSourcesCreated,
+      chainConnected: chainConnected,
+      chainBuilds: stats.chainBuilds,
+      connectCalls: stats.connectCalls,
+      disconnectCalls: stats.disconnectCalls,
+      visualRebuilds: stats.visualRebuilds,
+      disposedGeometries: stats.disposedGeometries,
+      disposedMaterials: stats.disposedMaterials,
+      framesRendered: stats.framesRendered
+    };
+  },
+  presetJSON: presetJSON
+};

@@ -2,6 +2,29 @@
 
 The code can be seen live on CodePen [here](https://codepen.io/jhancock532/full/zaxjzd/).
 
+## Running locally
+
+All dependencies are vendored under `vendor/` (three.js r89, dat.GUI, OrbitControls),
+so the project runs fully offline with no build step — open `index.html` directly,
+or serve the folder with any static file server. The scripts load at the end of
+`<body>` so the DOM exists before `main.js` runs.
+
+Automated, dependency-free browser checks live in `tests/` and generate their own
+WAV fixtures in-page; see [`tests/VERIFICATION.md`](tests/VERIFICATION.md) for the
+headless Chrome commands and the manual acceptance walkthrough. The key invariants
+exercised there are:
+
+- choosing a new file tears down the previous `MediaElementSource → analyser →
+  destination` connections before rebuilding the single analysis chain; the
+  `MediaElementAudioSourceNode` is created exactly once per `<audio>` element
+  (a second `createMediaElementSource` throws `InvalidStateError`);
+- cancelling the picker or supplying an unplayable file leaves the previous
+  playback state and `soundDataArray` intact (the bad file rolls back);
+- changes to `numSamples`, `nodesPerLine`, `segBaseRadius` and `segBrightness`
+  coalesce into one rebuild that swaps in a complete new visual and disposes the
+  old geometries/materials, with animation frames only ever touching the mounted
+  visual's actual array lengths.
+
 Creating a visualiser like this is easy and fun when you have the framework, below is a tutorial for the all the essentials to make one for yourself.
 
 It's made of three parts, <a href="https://github.com/jhancock532/Three-JS-Music-Visualiser/blob/master/README.md#webaudioapi-">WebAudioAPI</a>, <a href="https://github.com/jhancock532/Three-JS-Music-Visualiser/blob/master/README.md#three-js-">ThreeJS</a> and <a href="https://github.com/jhancock532/Three-JS-Music-Visualiser/blob/master/README.md#datgui-">dat.GUI</a>.

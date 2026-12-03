@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Visualiser verification harness</title>
+  <style>
+    body { font-family: monospace; background: #222; color: #ddd; }
+    #results { white-space: pre-wrap; padding: 12px; font-size: 13px; }
+    .pass { color: #6f6; }
+    .fail { color: #f66; font-weight: bold; }
+    .warn { color: #fc6; }
+  </style>
+</head>
+
+<body>
+  <h3>Music Visualiser — rebuild/re-entry verification</h3>
+  <pre id="results"></pre>
+  <!-- DOM elements main.js binds to (same markup as index.html). -->
+  <audio id="sound"></audio>
+  <input type="file" id="audioInput"/>
+
+  <!-- Scripts at the end of body so dat.GUI can auto-place its panel. -->
+  <script src="../vendor/three.min.js"></script>
+  <script src="../vendor/OrbitControls.js"></script>
+  <script src="../vendor/dat.gui.min.js"></script>
+  <script src="../main.js"></script>
+  <script>
+  (function () {
+    const out = document.getElementById("results");
+    let failures = 0, warnings = 0;
+    const consoleErrors = [];
+
+    function line(cls, msg) {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = (cls === "fail" ? "FAIL " : cls === "warn" ? "WARN " : "PASS ") + msg + "\n";
+      out.appendChild(span);
+    }
+    function assert(cond, msg) {
+      if (cond) { line("pass", msg); }
+      else { failures++; line("fail", msg); }
+    }
+    function warn(msg) { warnings++; line("warn", msg); }
+
+    // Capture every console error / uncaught error for the whole run.
+    const origError = console.error;
+    console.error = function () {
+      consoleErrors.push(Array.prototype.slice.call(arguments).join(" "));
+      origError.apply(console, arguments);
+    };
+    window.addEventListener("error", function (e) { consoleErrors.push("window.onerror: " + e.message); });
+    window.addEventListener("unhandledrejection", function (e) { consoleErrors.push("unhandledrejection: " + e.reason); });
+
+    const test = window.visualizerTest;
+
+    // Headless --virtual-time-budget only services a single rAF, so all
+    // waiting goes through setTimeout, which virtual time fast-forwards.
+    function delay(ms) {
+      return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+    function waitFor(predicate, timeoutMs, label) {
+      return new Promise(function (resolve, reject) {
+        const deadline = Date.now() + timeoutMs;
+        (function poll() {
+          let result;
+          try { result = predicate(); } catch (e) { result = false; }
+          if (result) return resolve();
+          if (Date.now() >= deadline) return reject(new Error("timeout waiting for " + label));
+          setTimeout(poll, 25);
+        })();
+      });
+    }
+
+    // Builds a small playable PCM WAV File containing a sine tone.
+    function makeWavFile(freq, fileName) {
+      const sampleRate = 22050, seconds = 1, numSamples = sampleRate * seconds;
+      const buffer = new ArrayBuffer(44 + numSamples * 2);
+      const view = new DataView(buffer);
+      function writeStr(offset, str) {
+        for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+      }
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + numSamples * 2, true);
+      writeStr(8, "WAVE"); writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);            // PCM
+      view.setUint16(22, 1, true);            // mono
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, numSamples * 2, true);
+      for (let i = 0; i < numSamples; i++) {
+        const v = Math.sin(2 * Math.PI * freq * i / sampleRate) * 0.4;
+        view.setInt16(44 + i * 2, v * 0x7fff, true);
+      }
+      return new File([buffer], fileName, { type: "audio/wav" });
+    }
+
+    function makeBadWavFile() {
+      return new File([new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])], "broken.wav", { type: "audio/wav" });
+    }
+
+    function assertNoConsoleErrors(label) {
+      const unexpected = consoleErrors.filter(function (m) {
+        // Play() rejections are environmental (headless autoplay), not logic errors.
+        return !/Audio playback failed/.test(m);
+      });
+      assert(unexpected.length === 0, label + " — no console/uncaught errors" +
+        (unexpected.length ? " -> " + unexpected.join(" | ") : ""));
+    }
+
+    function assertVisualConsistent(label) {
+      const s = test.getState();
+      assert(s.springsCount === s.effectiveNumSamples,
+        label + " — springs (" + s.springsCount + ") match effective numSamples (" + s.effectiveNumSamples + ")");
+      assert(s.segmentsCount === s.effectiveNumSamples,
+        label + " — segments (" + s.segmentsCount + ") match effective numSamples (" + s.effectiveNumSamples + ")");
+      assert(s.groupChildren === 2 * s.effectiveNumSamples,
+        label + " — mounted group holds 2 meshes per sample (" + s.groupChildren + ")");
+      assert(s.mountedVisualGroups === 1,
+        label + " — exactly one visual group in scene (no leftover geometry)");
+      assert(s.skyboxPresent, label + " — skybox still present");
+    }
+
+    async function run() {
+      // ---- S0: initial state ---------------------------------------------
+      await delay(100);
+      let s = test.getState();
+      assert(s.framesRendered >= 1, "S0 initial — animation frames are rendering (" + s.framesRendered + ")");
+      assert(s.soundDataArrayDefined === false, "S0 initial — soundDataArray untouched before first file");
+      assertVisualConsistent("S0 initial");
+      assertNoConsoleErrors("S0 initial");
+
+      // ---- S1: first file load -------------------------------------------
+      const wav1 = makeWavFile(440, "tone-440.wav");
+      const soundEl = document.getElementById("sound");
+      assert(test.selectFile(wav1) === true, "S1 first file — selectFile accepts the file");
+      await waitFor(function () {
+        return test.getState().soundDataArrayDefined && soundEl.readyState >= 2;
+      }, 5000, "first file loadeddata");
+      await delay(150); // let several animate() frames run against the new source
+      s = test.getState();
+      assert(s.mediaElementSourcesCreated === 1,
+        "S1 first file — exactly one MediaElementSource created (" + s.mediaElementSourcesCreated + ")");
+      assert(s.chainConnected, "S1 first file — analysis chain connected");
+      assert(s.chainBuilds === 1, "S1 first file — one chain build (" + s.chainBuilds + ")");
+      assert(s.soundDataArrayDefined && s.soundDataArrayLength === 512,
+        "S1 first file — soundDataArray initialised to frequencyBinCount (512)");
+      assertVisualConsistent("S1 first file");
+      assertNoConsoleErrors("S1 first file");
+      warn("live spectrum motion is visual; confirm bars move in a real browser (headless has no audio output)");
+
+      // ---- S2: select a second file --------------------------------------
+      const wav2 = makeWavFile(880, "tone-880.wav");
+      const srcBefore = soundEl.src;
+      const readyBefore = soundEl.readyState;
+      assert(test.selectFile(wav2) === true, "S2 re-select — second file accepted");
+      await waitFor(function () { return soundEl.readyState >= 2 && soundEl.src !== srcBefore; },
+        5000, "second file loadeddata");
+      await delay(150);
+      s = test.getState();
+      assert(s.mediaElementSourcesCreated === 1,
+        "S2 re-select — still exactly ONE MediaElementSource (no duplicate source for same audio element)");
+      assert(s.chainBuilds === 2, "S2 re-select — chain rebuilt once (teardown + reconnect), builds=" + s.chainBuilds);
+      assert(s.disconnectCalls >= 2, "S2 re-select — previous chain nodes were disconnected (" + s.disconnectCalls + ")");
+      assert(s.chainConnected, "S2 re-select — new chain connected");
+      assert(s.soundDataArrayLength === 512, "S2 re-select — soundDataArray still a valid 512-bin array");
+      assert(soundEl.src !== srcBefore && readyBefore >= 2,
+        "S2 re-select — audio element now points at the new file; previous one was playable");
+      assertVisualConsistent("S2 re-select");
+      assertNoConsoleErrors("S2 re-select");
+
+      // ---- S3: cancel the file picker ------------------------------------
+      const buildsBefore = test.getState().chainBuilds;
+      const dataLenBefore = test.getState().soundDataArrayLength;
+      const framesBefore = test.getState().framesRendered;
+      test.cancelSelection();
+      await delay(150);
+      s = test.getState();
+      assert(s.chainBuilds === buildsBefore, "S3 cancel — chain build count unchanged (" + s.chainBuilds + ")");
+      assert(s.soundDataArrayLength === dataLenBefore, "S3 cancel — soundDataArray left fully initialised");
+      assert(s.chainConnected, "S3 cancel — previous chain still connected and playable");
+      assert(s.framesRendered >= framesBefore, "S3 cancel — animation loop still alive");
+      assertNoConsoleErrors("S3 cancel");
+
+      // ---- S4: unplayable file keeps the previous state ------------------
+      const goodSrc = soundEl.src;
+      test.selectFile(makeBadWavFile());
+      await waitFor(function () { return soundEl.src === goodSrc; }, 5000, "rollback after decode error");
+      await delay(100);
+      s = test.getState();
+      assert(soundEl.src === goodSrc, "S4 bad file — audio element rolled back to the previous playable file");
+      assert(s.soundDataArrayDefined && s.soundDataArrayLength === 512,
+        "S4 bad file — soundDataArray never left half-initialised");
+      assert(s.chainConnected, "S4 bad file — analysis chain still connected");
+      assertVisualConsistent("S4 bad file");
+      assertNoConsoleErrors("S4 bad file");
+
+      // ---- S5: rapid preset switching ------------------------------------
+      const bundles = test.presetJSON.remembered;
+      const order = ["Default", "Triangles", "Flower", "Segments Only"];
+      const disposedGeoBefore = test.getState().disposedGeometries;
+      // Burst: apply every preset back-to-back in one synchronous tick.
+      for (let round = 0; round < 3; round++) {
+        order.forEach(function (name) { test.applyPresetBundle(bundles[name]); });
+      }
+      await test.flushRebuild();   // coalesced rebuild runs here, exactly once
+      await delay(150);
+      s = test.getState();
+      assert(s.visualRebuilds >= 1, "S5 presets — coalesced rebuild occurred (" + s.visualRebuilds + ")");
+      assertVisualConsistent("S5 presets (burst, ends on Segments Only: 256 samples, 1 node/line)");
+      assert(s.effectiveNumSamples === 256, "S5 presets — Segments Only gives 256 effective samples");
+      assert(s.effectiveNodesPerLine === 1, "S5 presets — Segments Only gives 1 node per line");
+      assert(s.disposedGeometries > disposedGeoBefore,
+        "S5 presets — old geometries disposed (" + s.disposedGeometries + " total), not just dropped");
+
+      // Flower: fractional GUI values must not desync arrays or vertices.
+      test.applyPresetBundle(bundles["Flower"]);
+      await test.flushRebuild();
+      await delay(150);
+      s = test.getState();
+      assert(s.rawNumSamples !== Math.round(s.rawNumSamples),
+        "S5 Flower — raw preset value is fractional (" + s.rawNumSamples + ")");
+      assert(s.effectiveNumSamples === 219, "S5 Flower — fractional numSamples normalised to 219");
+      assert(s.effectiveNodesPerLine === 145, "S5 Flower — fractional nodesPerLine normalised to 145");
+      assertVisualConsistent("S5 Flower");
+      assertNoConsoleErrors("S5 Flower");
+
+      // Fast sequential switching with delays in between (stress).
+      for (let i = 0; i < 8; i++) {
+        test.applyPresetBundle(bundles[order[i % order.length]]);
+        await test.flushRebuild();
+      }
+      await delay(200);
+      assertVisualConsistent("S5 rapid sequential presets");
+      assertNoConsoleErrors("S5 rapid sequential presets");
+
+      // ---- S6: zero numSamples edge case ---------------------------------
+      // Simulate dragging the "Number" slider to its 0 minimum.
+      springs.numSamples = 0;
+      test.rebuildNow();
+      await delay(150);
+      s = test.getState();
+      assert(s.effectiveNumSamples === 1, "S6 zero — numSamples=0 clamps to 1 instead of empty/NaN geometry");
+      assertVisualConsistent("S6 zero");
+      assertNoConsoleErrors("S6 zero");
+
+      // ---- Summary --------------------------------------------------------
+      assertNoConsoleErrors("whole run");
+      const summary = document.createElement("h2");
+      if (failures === 0) {
+        summary.textContent = "ALL TESTS PASSED" + (warnings ? " (" + warnings + " advisory warnings)" : "");
+        summary.style.color = "#6f6";
+        document.title = "ALL TESTS PASSED";
+      } else {
+        summary.textContent = failures + " TEST(S) FAILED";
+        summary.style.color = "#f66";
+        document.title = "TEST FAILURE";
+      }
+      out.insertBefore(summary, out.firstChild);
+      // Persist a machine-readable marker as well as the visible panel.
+      document.body.setAttribute("data-result", failures === 0 ? "PASS" : "FAIL");
+      document.body.setAttribute("data-failures", String(failures));
+    }
+
+    run().catch(function (err) {
+      failures++;
+      line("fail", "harness error: " + err.message + "\n" + (err.stack || ""));
+      document.title = "TEST FAILURE";
+      document.body.setAttribute("data-result", "FAIL");
+    });
+  })();
+  </script>
+</body>
+
+</html>

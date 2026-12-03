@@ -159,6 +159,8 @@ class Rack {
     const blockIdSeq = new Sequence();
     const cxnIdSeq = new Sequence();
 
+    const deactivatedBlockInstances = new WeakSet(); // so a block's cleanup is run at most once
+
     let showFront = true;
 
     const blockHelpPanelElem = viewContainer.querySelector('.block-help-panel');
@@ -210,6 +212,12 @@ class Rack {
     };
 
     const isValidConnection = ({outBlockId, outPortName, inBlockId, inPortName}) => {
+      // The endpoints may have been removed (e.g. while a wire is being dragged),
+      //  in which case a connection must not be created.
+      if (!blockInfo.hasOwnProperty(outBlockId) || !blockInfo.hasOwnProperty(inBlockId)) {
+        return false;
+      }
+
       const outBlock = blockInfo[outBlockId].instance;
       const inBlock = blockInfo[inBlockId].instance;
 
@@ -229,9 +237,21 @@ class Rack {
         }
       }
 
-      // Verify that ports are matching types
-      if (outBlock.outputs[outPortName].type !== inBlock.inputs[inPortName].type) {
+      // Verify that ports are matching types, and that they have the properties
+      //  needed to actually make the connection
+      const outPort = outBlock.outputs[outPortName];
+      const inPort = inBlock.inputs[inPortName];
+      if (outPort.type !== inPort.type) {
         return false;
+      }
+      if (outPort.type === 'audio') {
+        if (!outPort.node || !inPort.node) {
+          return false;
+        }
+      } else if (outPort.type === 'gateEvent') {
+        if ((typeof outPort.subscribe !== 'function') || (typeof inPort.notify !== 'function')) {
+          return false;
+        }
       }
 
       // Didn't find any problems
@@ -386,7 +406,7 @@ class Rack {
           };
 
           let hit = false;
-          if (deletingWiresMode) {
+          if (deletingWiresMode && mousePos) {
             // Do a "test" stroke just for hit detection
             ctx.strokeStyle = 'rgba(0, 0, 0, 0)';
             ctx.lineWidth = 20;
@@ -409,6 +429,15 @@ class Rack {
     };
 
     const addingWireCxnSpec = () => {
+      // If either jack's block has been removed (e.g. while dragging), there is
+      //  no valid connection to be made.
+      if (!addingWireAttachedJack || !isJackInLiveBlock(addingWireAttachedJack)) {
+        return null;
+      }
+      if (currentEnteredJack && !isJackInLiveBlock(currentEnteredJack)) {
+        return null;
+      }
+
       if (currentEnteredJack) {
         if (addingWireAttachedJack.dataset.inout === 'input') {
           if (currentEnteredJack.dataset.inout === 'input') {
@@ -445,6 +474,11 @@ class Rack {
     };
 
     const updateAddingWire = () => {
+      if (!addingWireAttachedJack || !isJackInLiveBlock(addingWireAttachedJack)) {
+        // No wire being added, or its endpoint block was removed
+        addingWireAttachedJack = null;
+        addingWireLooseCoord = null;
+      }
       if (showFront || !addingWireAttachedJack) {
         addingWireCanvasElem.style.display = 'none';
       } else {
@@ -529,7 +563,7 @@ class Rack {
 
     const finishAddingWire = () => {
       if (!addingWireAttachedJack) {
-        throw new Error('internal error');
+        return;
       }
 
       if (currentEnteredJack) {
@@ -561,7 +595,7 @@ class Rack {
     };
 
     const handleMouseDown = (e) => {
-      if (deletingWiresMode) {
+      if (deletingWiresMode && mousePos) {
         const hitWireCxnIds = updateWires();
         if (hitWireCxnIds.length > 0) {
           e.preventDefault();
@@ -616,6 +650,32 @@ class Rack {
       jackElem.style.cursor = 'default';
       currentEnteredJack = null;
     }
+
+    const isJackInLiveBlock = (jackElem) => {
+      if (!jackElem || !jackElem.dataset || !jackElem.parentNode || !jackElem.parentNode.parentNode) {
+        return false;
+      }
+      const bid = jackElem.dataset.blockid;
+      return blockInfo.hasOwnProperty(bid) &&
+        (blockInfo[bid].jackContainerElem === jackElem.parentNode.parentNode);
+    };
+
+    // Cancel any in-progress wire drag, e.g. because one of its endpoint blocks is
+    //  about to be removed. Also clear hover/deleting state that refers to removed UI.
+    const cancelAddingWire = () => {
+      if (addingWireAttachedJack) {
+        addingWireAttachedJack.style.backgroundColor = JACK_NORMAL_BACKGROUND_COLOR;
+        addingWireAttachedJack.style.cursor = 'default';
+      }
+      addingWireAttachedJack = null;
+      addingWireLooseCoord = null;
+      if (currentEnteredJack) {
+        currentEnteredJack.style.backgroundColor = JACK_NORMAL_BACKGROUND_COLOR;
+        currentEnteredJack.style.cursor = 'default';
+      }
+      currentEnteredJack = null;
+      updateAddingWire();
+    };
 
     const createJackElem = (blockId, inout, portName, ralign) => {
       const jackElem = document.createElement('div');
@@ -721,8 +781,43 @@ class Rack {
       updatePatchConnectOptions();
     }
 
+    const cleanupBlockInstance = (binst) => {
+      // Blocks historically name their cleanup method either deactivate() or
+      //  destroy(). Support both, and make sure cleanup runs at most once.
+      if (deactivatedBlockInstances.has(binst)) {
+        return;
+      }
+      deactivatedBlockInstances.add(binst);
+
+      let cleanup = null;
+      if (typeof binst.deactivate === 'function') {
+        cleanup = () => binst.deactivate();
+      } else if (typeof binst.destroy === 'function') {
+        cleanup = () => binst.destroy();
+      }
+
+      if (cleanup) {
+        try {
+          cleanup();
+        } catch (e) {
+          console.error('Error while cleaning up block', e);
+        }
+      }
+    };
+
     const removeBlock = (bid) => {
-      // Remove all connections to/from it
+      if (!blockInfo.hasOwnProperty(bid)) {
+        return; // already removed, or never existed
+      }
+
+      // If a wire is being dragged or hovered from/to this block, cancel it so
+      //  that releasing the mouse can't create a connection to a dead block.
+      if ((addingWireAttachedJack && (addingWireAttachedJack.dataset.blockid === bid)) ||
+          (currentEnteredJack && (currentEnteredJack.dataset.blockid === bid))) {
+        cancelAddingWire();
+      }
+
+      // Remove all connections to/from it, before cleaning up the block itself
       const cidsToRemove = [];
       for (const cid in cxnInfo) {
         const info = cxnInfo[cid];
@@ -734,62 +829,118 @@ class Rack {
         removeConnection(cid);
       }
 
-      // Deactivate if it has a deactivation method
-      const binst = blockInfo[bid].instance;
-      if (binst.deactivate) {
-        binst.deactivate();
-      }
+      // Clean up the block now that nothing is connected to it
+      cleanupBlockInstance(blockInfo[bid].instance);
 
       // Unmount its UI and wrapper
-      blockContainerElem.removeChild(blockInfo[bid].wrapperElem);
+      const wrapperElem = blockInfo[bid].wrapperElem;
+      if (wrapperElem && wrapperElem.parentNode) {
+        wrapperElem.parentNode.removeChild(wrapperElem);
+      }
 
       delete blockInfo[bid];
 
       updateWires();
+      updateAddingWire();
       updatePatchConnectOptions();
     };
 
     const addConnection = ({outBlockId, outPortName, inBlockId, inPortName}) => {
+      // Refuse to create connections to/from blocks or ports that no longer
+      //  exist (for example if a block was removed mid-drag).
+      if (!blockInfo.hasOwnProperty(outBlockId) || !blockInfo.hasOwnProperty(inBlockId)) {
+        return null;
+      }
+
+      const outBlock = blockInfo[outBlockId].instance;
+      const inBlock = blockInfo[inBlockId].instance;
+
+      if (!outBlock.outputs.hasOwnProperty(outPortName) || !inBlock.inputs.hasOwnProperty(inPortName)) {
+        return null;
+      }
+
+      const outPort = outBlock.outputs[outPortName];
+      const inPort = inBlock.inputs[inPortName];
+      if (outPort.type !== inPort.type) {
+        return null;
+      }
+
+      // Don't create duplicate connections between the same pair of ports
+      for (const existingCid in cxnInfo) {
+        const existing = cxnInfo[existingCid];
+        if ((existing.outBlockId === outBlockId) && (existing.outPortName === outPortName) &&
+            (existing.inBlockId === inBlockId) && (existing.inPortName === inPortName)) {
+          return null;
+        }
+      }
+
+      // Validate and compute the disconnect function before registering anything
+      let disconnect = null;
+      if (outPort.type === 'audio') {
+        const outNode = outPort.node;
+        const inNode = inPort.node;
+        if (!outNode || !inNode) {
+          return null;
+        }
+        disconnect = (() => {
+          outNode.connect(inNode);
+          return () => {
+            try {
+              outNode.disconnect(inNode); // NOTE: This was added later on to Web Audio spec
+            } catch (e) {
+              // Be tolerant of nodes that were already disconnected
+            }
+          };
+        })();
+      } else if (outPort.type === 'gateEvent') {
+        if ((typeof outPort.subscribe !== 'function') || (typeof inPort.notify !== 'function')) {
+          return null;
+        }
+        const unsubscribe = outPort.subscribe(inPort.notify);
+        disconnect = () => {
+          if (typeof unsubscribe === 'function') {
+            unsubscribe();
+          }
+        };
+      } else {
+        return null;
+      }
+
       const cid = 'c' + cxnIdSeq.next();
 
-      const info = {
+      cxnInfo[cid] = {
         outBlockId,
         outPortName,
         inBlockId,
         inPortName,
-        disconnect: undefined, // function to remove connection
+        disconnect,
       };
-      cxnInfo[cid] = info;
-
-      const outBlock = blockInfo[outBlockId].instance;
-      const inBlock = blockInfo[inBlockId].instance;
-      switch (outBlock.outputs[outPortName].type) {
-        case 'audio':
-          const outNode = outBlock.outputs[outPortName].node;
-          const inNode = inBlock.inputs[inPortName].node;
-          outNode.connect(inNode);
-          info.disconnect = (() => {
-            outNode.disconnect(inNode); // NOTE: This was added later on to Web Audio spec
-          });
-          break;
-
-        case 'gateEvent':
-          info.disconnect = outBlock.outputs[outPortName].subscribe(inBlock.inputs[inPortName].notify);
-          break;
-
-        default:
-          throw new Error('Invalid port type');
-      }
 
       updatePatchConnectionList();
       updatePatchConnectionValidity();
       updateWires();
+
+      return cid;
     }
 
     const removeConnection = (cid) => {
       const info = cxnInfo[cid];
-      info.disconnect();
+      if (!info) {
+        return; // already removed, or never existed
+      }
+
+      // Delete from the registry first so that any re-entrant call can't try to
+      //  disconnect the same connection twice.
       delete cxnInfo[cid];
+
+      if (typeof info.disconnect === 'function') {
+        try {
+          info.disconnect();
+        } catch (e) {
+          console.error('Error while disconnecting connection', e);
+        }
+      }
+
       updatePatchConnectionList();
       updatePatchConnectionValidity();
       updateWires();
@@ -917,7 +1068,16 @@ class Rack {
     updatePatchConnectOptions();
     updateWires();
 
+    let rackDeactivated = false;
     this.deactivate = () => {
+      if (rackDeactivated) {
+        return; // already deactivated
+      }
+      rackDeactivated = true;
+
+      // Cancel any wire that is currently being dragged
+      cancelAddingWire();
+
       // NOTE: We remove blocks one by one. It might be safe to just directly
       //  deactivate them and do less work, but this is easy and should be robust.
       const bids = [];
@@ -927,6 +1087,11 @@ class Rack {
 
       for (const bid of bids) {
         removeBlock(bid);
+      }
+
+      // Should already be empty, but make sure no connection bookkeeping remains
+      for (const cid in cxnInfo) {
+        removeConnection(cid);
       }
 
       document.removeEventListener('keydown', onKeydownFunc);
@@ -941,6 +1106,8 @@ class Rack {
     this.blockInfo = blockInfo;
     this.blockContainerElem = blockContainerElem;
     this.cxnInfo = cxnInfo;
+    this.addConnection = addConnection;
+    this.removeConnection = removeConnection;
     this.removeBlock = removeBlock;
   }
 

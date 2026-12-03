@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+
+    <head>
+        <meta charset="utf-8">
+        <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0">
+        <title>sono - examples - oscillator</title>
+        <link href="favicon.ico" rel="shortcut icon">
+        <link href="css/styles.css" rel="stylesheet">
+        <link rel="stylesheet" href="//cdnjs.cloudflare.com/ajax/libs/highlight.js/9.10.0/styles/darcula.min.css">
+    </head>
+
+    <body>
+        <section>
+            <header>
+                <h2>oscillator</h2>
+            </header>
+
+            <div class="Controls" data-controls></div>
+
+            <div class="Controls">
+                <canvas class="Control-canvas" data-waveform width="400" height="200"></canvas>
+            </div>
+
+            <pre><code class="js">
+      const sineWave = sono.create('sine');
+      sineWave.frequency = 100;
+      sineWave.volume = 0.1;
+      sineWave.play();
+    </code></pre>
+
+        </section>
+
+        <script src="js/disable.js"></script>
+        <script src="../dist/sono.js"></script>
+        <script src="js/ui.js"></script>
+        <script>
+            (function() {
+                'use strict';
+
+                var sono = window.sono;
+                var ui = window.ui;
+
+                sono.log();
+
+                var sineWave = sono.create('sine'),
+                    distort = sineWave.effects.add(sono.distortion()),
+                    filter = sineWave.effects.add(sono.lowpass({
+                        frequency: 100,
+                        peak: 10
+                    })),
+                    analyser = sineWave.effects.add(sono.analyser({
+                        fftSize: 2048
+                    }));
+
+                sineWave.frequency = 80;
+                sineWave.volume = 0.1;
+                filter.Q = 20;
+
+                var controls = document.querySelector('[data-controls]');
+
+                var control = ui.createToggle({
+                    el: controls,
+                    name: 'Sine wave',
+                    value: false
+                }, function() {
+                    if (sineWave.playing) {
+                        sineWave.pause();
+                    } else {
+                        sineWave.play();
+                    }
+                });
+
+                ui.createControl({
+                    el: controls,
+                    name: 'Frequency',
+                    min: 20,
+                    max: sono.context.sampleRate / 2,
+                    value: sineWave.frequency,
+                    places: 0
+                }, function(value) {
+                    sineWave.frequency = value;
+                });
+
+                ui.createControl({
+                    el: controls,
+                    name: 'Filter',
+                    min: 20,
+                    max: sono.context.sampleRate / 2,
+                    value: 80,
+                    places: 0
+                }, function(value) {
+                    filter.frequency = value;
+                });
+
+                ui.createControl({
+                    el: controls,
+                    name: 'Distortion',
+                    min: 0,
+                    max: 2,
+                    value: 0,
+                    places: 3
+                }, function(value) {
+                    distort.level = value;
+                });
+
+                var waveformer = sono.utils.waveformer({
+                    canvas: document.querySelector('[data-waveform]'),
+                    style: 'line',
+                    waveform: analyser.getWaveform(),
+                    color: function(position, length) {
+                        var hue = (position / length) * 360;
+                        return 'hsl(' + hue + ', 100%, 40%)';
+                    },
+                    transform: function(value) {
+                        //   return value / 256;
+                        return value;
+                    }
+                });
+
+                function pitchCallback(obj) {
+                    //   console.log('note:', obj.note);
+                }
+
+                var count = 0;
+
+                function draw() {
+                    window.requestAnimationFrame(draw);
+                    analyser.getPitch(pitchCallback);
+                    count++;
+
+                    if (count % 3 === 0) {
+                        waveformer(analyser.getWaveform());
+                    }
+                }
+                draw();
+
+            }());
+        </script>
+        <script src="//cdnjs.cloudflare.com/ajax/libs/highlight.js/9.10.0/highlight.min.js"></script>
+        <script>hljs.initHighlightingOnLoad();</script>
+    </body>
+
+</html>

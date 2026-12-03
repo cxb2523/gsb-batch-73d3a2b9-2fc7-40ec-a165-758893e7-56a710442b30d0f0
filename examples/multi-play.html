@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+
+    <head>
+        <meta charset="utf-8">
+        <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0">
+        <title>sono - examples - multiPlay</title>
+        <link href="css/styles.css" rel="stylesheet">
+        <link rel="stylesheet" href="//cdnjs.cloudflare.com/ajax/libs/highlight.js/9.10.0/styles/darcula.min.css">
+    </head>
+
+    <body>
+        <section>
+            <header>
+                <h2>multi play</h2>
+            </header>
+
+            <div class="Controls" style="display: block; text-align: center">
+                <output></output>
+                <div data-info></div>
+            </div>
+
+            <div class="Controls" data-controls>
+            </div>
+
+            <pre><code class="js">
+sono.create({
+    id: 'sound',
+    url: 'hit.ogg',
+    multiPlay: true
+});
+    </code></pre>
+
+
+        </section>
+
+        <script src="js/disable.js"></script>
+        <script src="../dist/sono.js"></script>
+        <script src="js/base-url.js"></script>
+        <script src="js/ui.js"></script>
+        <script>
+            var baseURL = window.baseURL;
+            var sono = window.sono;
+            sono.log();
+
+            var sound = null;
+
+            var info = document.querySelector('[data-info]');
+            var output = document.querySelector('output');
+            var url = baseURL + 'hit.mp3';
+
+            function init() {
+                var sound = sono.get('sound');
+
+                ui.createToggle({
+                    el: document.querySelector('[data-controls]'),
+                    name: 'Toggle singlePlay',
+                    value: true
+                }, function(value) {
+                    sound.singlePlay = value;
+                });
+
+                ui.createTrigger({
+                    el: document.querySelector('[data-controls]'),
+                    name: 'Trigger sound'
+                }, function(value) {
+                    sound.play();
+                });
+
+                function update() {
+                    window.requestAnimationFrame(update);
+                    output.value = ((sound.currentTime * 100) / 100).toFixed(2) + '/' + ((sound.duration * 100) / 100).toFixed(2);
+
+                    var msg = '';
+                    msg += 'created:' + sound.sourceInfo.created + '<br>';
+                    msg += 'active:' + sound.sourceInfo.active + '<br>';
+                    msg += 'pooled:' + sound.sourceInfo.pooled;
+                    info.innerHTML = msg;
+                }
+                update();
+            }
+
+            sound = sono.load({
+                id: 'sound',
+                url: url,
+                multiPlay: true,
+                onComplete: init
+            });
+        </script>
+        <script src="//cdnjs.cloudflare.com/ajax/libs/highlight.js/9.10.0/highlight.min.js"></script>
+        <script>hljs.initHighlightingOnLoad();</script>
+    </body>
+
+</html>

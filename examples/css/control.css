@@ -1,0 +1,270 @@
+:root {
+    --control-bg: #bbcccc;
+    --control-markColor: white;
+    --control-markWidth: 10px;
+    --control-diameter: 122px;
+}
+
+.Controls {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-bottom: 40px;
+    text-align: center;
+    width: 100%;
+}
+
+.Controls--viz {
+    max-width: 666px;
+    justify-content: space-between;
+}
+
+/*.Controls > * {
+    border: 1px dashed red;
+}*/
+
+.Controls > *.is-disabled,
+.Controls > *.is-disabled * {
+    opacity: 0.8;
+    pointer-events: none;
+    user-select: none;
+    filter: grayscale();
+}
+
+@media (--mobile) {
+    .Controls {
+        margin-bottom: 20px;
+    }
+}
+
+.Control {
+    align-items: center;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 222px;
+    pointer-events: none;
+}
+
+.Control-name {
+    margin: 10px 0;
+    text-align: center;
+}
+
+.Control-inner {
+    align-items: baseline;
+    display: flex;
+    justify-content: center;
+    user-select: none;
+}
+
+.Control-circle {
+    background-color: var(--control-bg);
+    border-radius: 50%;
+    height: var(--control-diameter);
+    padding: 10px;
+    pointer-events: all;
+    width: var(--control-diameter);
+    text-align: center;
+}
+
+.Control-output {
+    display: block;
+    font-size: 16px;
+    margin: 8px 0;
+    width: calc(var(--control-diameter) - 30px);
+    text-align: center;
+}
+
+.Control-bound {
+    flex: 1 0;
+    font-size: 12px;
+    width: 65px;
+}
+
+.Control-bound:first-of-type {
+    text-align: right;
+}
+
+.Control-mark {
+    display: inline-block;
+    pointer-events: none;
+}
+
+.Control-mark--arrow {
+    border-bottom: 25px solid var(--control-markColor);
+    border-left: 20px solid transparent;
+    border-right: 20px solid transparent;
+    height: 0;
+    width: 0;
+}
+
+.Control-mark--line {
+    border: calc(var(--control-markWidth) / 2) solid var(--control-markColor);
+    height: 32px;
+    margin-top: 8px;
+    width: 0;
+}
+
+.Control-mark--tick {
+    border-bottom: var(--control-markWidth) solid var(--control-markColor);
+    border-right: var(--control-markWidth) solid var(--control-markColor);
+    height: 40px;
+    margin-top: 28px;
+    transform: rotate(45deg);
+    width: 20px;
+}
+
+.Control-mark--cross {
+    background-color: var(--control-markColor);
+    height: 60px;
+    margin-top: 20px;
+    transform: rotate(45deg);
+    width: var(--control-markWidth);
+}
+
+.Control-mark--cross::after {
+    background-color: var(--control-markColor);
+    content: "";
+    display: inline-block;
+    height: 60px;
+    transform: rotate(90deg);
+    width: var(--control-markWidth);
+}
+
+.Control-mark--play {
+    width: 0;
+    height: 0;
+    border-top: 30px solid transparent;
+    border-bottom: 30px solid transparent;
+    border-left: 40px solid var(--control-markColor);
+    margin-left: 10px;
+    margin-top: 20px;
+}
+
+.Control-canvas {
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    margin-top: 40px;
+}
+
+.Control-warning {
+    color: tomato;
+    display: none;
+    padding: 40px 80px;
+    text-align: center;
+    font-size: 20px;
+}
+
+.Control-warning.is-visible {
+    display: block;
+}
+
+@media (--mobile) {
+    .Control-warning {
+        font-size: 16px;
+    }
+}
+
+.Upload,
+.Button {
+    background-color: var(--control-bg);
+    border-radius: 8px;
+    color: white;
+    font-size: 20px;
+    height: 50px;
+    overflow: hidden;
+    padding: 10px 20px;
+    pointer-events: all;
+    position: relative;
+    text-align: center;
+}
+
+@media (--mobile) {
+    .Upload,
+    .Upload-title {
+        display: none;
+    }
+}
+
+.Upload input {
+    background: white;
+    cursor: pointer;
+    display: block;
+    filter: alpha(opacity=0);
+    font-size: 100px;
+    min-height: 100%;
+    min-width: 100%;
+    opacity: 0;
+    outline: none;
+    position: absolute;
+    right: 0;
+    text-align: right;
+    top: 0;
+}
+
+.Button:focus,
+.Select:focus {
+    outline: 0;
+}
+
+.Button,
+.Select,
+.Upload {
+    margin: 0 30px;
+    min-width: 162px;
+}
+
+.Fader-inner {
+    background-color: var(--control-bg);
+    border-radius: 8px;
+    width: 94px;
+    height: 122px;
+}
+
+.Fader-handle {
+    background-color: var(--control-markColor);
+    border-radius: 8px;
+    width: 86px;
+    height: 14px;
+    margin: 4px;
+}
+
+.Select {
+    appearance: none;
+    background-color: var(--control-bg);
+    background-image: url("data:image/svg+xml;charset=utf-8;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxOCIgaGVpZ2h0PSIxMSI+PHBhdGggZmlsbD0iI0ZGRiIgZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNNy45IDEwLjIxM0wxLjQxMyAzLjcyOGMtLjc4LS43OC0uNzgtMi4wNDcgMC0yLjgzLjM3NS0uMzc0Ljg4NC0uNTg0IDEuNDE0LS41ODRIMTUuOGMxLjEwNCAwIDIgLjg5NSAyIDIgMCAuNTMtLjIxMiAxLjA0LS41ODcgMS40MTRsLTYuNDg1IDYuNDg1Yy0uNzguNzgtMi4wNDcuNzgtMi44MyAweiIvPjwvc3ZnPg==");
+    background-position: right 14px top 20px;
+    background-repeat: no-repeat;
+    background-size: 18px 11px;
+    border: 0;
+    border-radius: 8px;
+    color: white;
+    font-size: 20px;
+    padding: 10px 46px 10px 20px;
+
+    &:focus {
+        border-color: rgba(0, 0, 0, 0.5);
+        outline: none;
+    }
+}
+
+.Select::-ms-expand {
+    display: none;
+}
+
+.Visualizer {
+    border-radius: 8px;
+    overflow: hidden;
+    position: relative;
+    width: 320px;
+    height: 100px;
+    margin-top: 20px;
+}
+
+.Visualizer > canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+}

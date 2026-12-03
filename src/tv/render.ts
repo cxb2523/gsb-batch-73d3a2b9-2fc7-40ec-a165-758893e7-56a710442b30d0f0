@@ -309,17 +309,55 @@ function grainPattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
   return ctx.createPattern(c, 'repeat');
 }
 
-/* bakes depend only on the shape and the size, so every head on the page shares them */
-const bakes = new Map<string, { front: HTMLCanvasElement; back: HTMLCanvasElement; glass: HTMLCanvasElement }>();
-function bakesFor(shape: Shape, unit: number) {
-  const key = `${shape.name}:${Math.round(unit)}`;
+/* The baked plates are a pure function of the shape and the device scale
+   they are rasterised at. That scale is itself driven by the whole frame
+   signature — `size` and, through frameFor, the `antenna` flag, which sets
+   how much of the box the head fills and where its centre sits — so the
+   cache key carries all of it. Rounding the scale to whole pixels (the old
+   key) aliased two layouts whose bakes had different raster sizes, and a
+   key without the antenna flag could reuse one antenna layout's bake for
+   the other. Heads with the same signature still hit one entry and share
+   the same baked canvases. */
+export interface BakeSet {
+  front: HTMLCanvasElement;
+  back: HTMLCanvasElement;
+  glass: HTMLCanvasElement;
+}
+const bakes = new Map<string, BakeSet>();
+
+/* fixed-point scale in device px per head unit: precise enough that a
+   slider step or an antenna switch always gets its own entry, stable
+   enough that identical frames share one */
+const scaleKey = (unit: number) => String(Math.round(unit * 1000) / 1000);
+
+export function bakeCacheKey(shape: Shape, antenna: boolean, unit: number): string {
+  return `${shape.name}|antenna=${antenna ? 1 : 0}|unit=${scaleKey(unit)}`;
+}
+
+function bakesFor(shape: Shape, antenna: boolean, unit: number): BakeSet {
+  const key = bakeCacheKey(shape, antenna, unit);
   let b = bakes.get(key);
   if (!b) {
     const sc = screenOf(shape);
-    b = { front: bakeFront(shape, unit), back: bakeBack(shape, unit), glass: bakeGlass(sc.hx * 2 * unit, sc.hy * 2 * unit) };
+    b = {
+      front: bakeFront(shape, unit),
+      back: bakeBack(shape, unit),
+      glass: bakeGlass(sc.hx * 2 * unit, sc.hy * 2 * unit),
+    };
     bakes.set(key, b);
   }
   return b;
+}
+
+/* observability for local samples / tests: the keys currently shared by
+   every head on the page, with each bake's raster size */
+export function bakeCacheSnapshot(): Array<{ key: string; front: [number, number]; back: [number, number]; glass: [number, number] }> {
+  return [...bakes.entries()].map(([key, b]) => ({
+    key,
+    front: [b.front.width, b.front.height],
+    back: [b.back.width, b.back.height],
+    glass: [b.glass.width, b.glass.height],
+  }));
 }
 
 const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
@@ -327,7 +365,11 @@ const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] 
 export class RobotRenderer {
   private shape: Shape | null = null;
   private meshes: HeadMeshes | null = null;
-  private unit = 0;
+  /* the signature of the frame the persistent resources were built for:
+     shape + antenna layout + device scale. Any change rebuilds the mesh
+     refs, the shared bakes, the screen canvas, the LED grids and the
+     screen base instead of keeping the previous size's textures */
+  private layoutKey = '';
   private ledKey = '';
   private front: HTMLCanvasElement | null = null;
   private back: HTMLCanvasElement | null = null;
@@ -344,17 +386,19 @@ export class RobotRenderer {
   private proj = new Float32Array(2048 * 3);
   private screenGeo = { pitch: 0, x0: 0, y0: 0 };
 
-  private prepare(shape: Shape, unit: number, led: RGB) {
-    if (Math.abs(unit - this.unit) > 0.5 || shape !== this.shape) {
-      this.unit = unit;
+  private prepare(shape: Shape, antenna: boolean, unit: number, led: RGB) {
+    const layoutKey = bakeCacheKey(shape, antenna, unit);
+    if (layoutKey !== this.layoutKey) {
+      this.layoutKey = layoutKey;
       this.shape = shape;
       this.meshes = headMeshes(shape);
-      const b = bakesFor(shape, unit);
+      const b = bakesFor(shape, antenna, unit);
       this.front = b.front;
       this.back = b.back;
       this.glass = b.glass;
       const sc = screenOf(shape);
       this.screen = makeCanvas(sc.hx * 2 * unit, sc.hy * 2 * unit);
+      /* the LED colour is re-baked into the screen base below */
       this.ledKey = '';
       /* the matrix covers the whole glass, the face area centred in it */
       const gl = glassOf(shape);
@@ -485,7 +529,7 @@ export class RobotRenderer {
       const was = LIGHTS[sim.previous].screen ?? palette.led;
       led = mix(was, led, sim.switched / 0.3).map(Math.round) as RGB;
     }
-    this.prepare(shape, U, led);
+    this.prepare(shape, opts.antenna, U, led);
     if (!this.layer || this.layer.width !== ctx.canvas.width || this.layer.height !== ctx.canvas.height) {
       this.layer = makeCanvas(ctx.canvas.width, ctx.canvas.height);
       this.grain = grainPattern(ctx);

@@ -16,7 +16,14 @@ function loop(now: number) {
   frame = 0;
   const dt = last ? Math.min(0.1, (now - last) / 1000) : 0;
   last = now;
-  subscribers.forEach((fn) => fn(dt));
+  /* one head throwing must not stop the loop every other head shares */
+  subscribers.forEach((fn) => {
+    try {
+      fn(dt);
+    } catch (err) {
+      console.error('[robot-heads] a shared-loop subscriber failed', err);
+    }
+  });
   if (subscribers.size) frame = requestAnimationFrame(loop);
 }
 
@@ -58,4 +65,15 @@ export function subscribe(fn: Tick): () => void {
     subscribers.delete(fn);
     if (!subscribers.size) stop();
   };
+}
+
+/**
+ * Observability for local samples and acceptance checks: how many heads
+ * currently hold a frame callback on the shared loop, and whether the
+ * loop's next animation frame is scheduled. After the last head unmounts
+ * or switches to static/paused the subscriber count is 0 and the loop is
+ * stopped; subscribing again re-arms it.
+ */
+export function tickerStats(): { subscribers: number; scheduled: boolean } {
+  return { subscribers: subscribers.size, scheduled: frame !== 0 };
 }

@@ -128,11 +128,12 @@ export const RobotHead = forwardRef<HTMLCanvasElement, RobotHeadProps>(function 
       paint(false);
       return;
     }
-    return subscribe((dt) => {
+    const tick = (dt: number) => {
       const s = sim.current!;
       const el = boxRef.current;
       if (el && interactiveRef.current && Number.isFinite(pointer.x)) {
-        /* measured from the resting head's centre */
+        /* measured from the resting head's centre of the CURRENT frame:
+           frameFor moves that centre when size or the antenna changes */
         const box = el.getBoundingClientRect();
         const f = frameRef.current;
         const dx = pointer.x - (box.left + box.width / 2);
@@ -141,7 +142,13 @@ export const RobotHead = forwardRef<HTMLCanvasElement, RobotHeadProps>(function 
       } else s.pointer = null;
       s.update(dt * speedRef.current);
       paint(true);
-    });
+    };
+    const unsubscribe = subscribe(tick);
+    /* paint once right away with the new frame so a size/antenna change is
+       laid out in the same commit instead of waiting for the next rAF and
+       briefly scaling the previous canvas backing store */
+    tick(0);
+    return unsubscribe;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [still, isStatic, size, stateKey, shapeKey, color, trimColor, screenColor, floorShadow, antenna]);
 

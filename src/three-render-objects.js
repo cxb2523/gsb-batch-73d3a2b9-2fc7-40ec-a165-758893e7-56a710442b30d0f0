@@ -64,7 +64,74 @@ import accessorFn from 'accessor-fn';
 import Kapsule from 'kapsule';
 import Tooltip from 'float-tooltip';
 
-import { emptyObject } from './three-gc.js';
+import { emptyObject, disposeMaterial } from './three-gc.js';
+
+// Releases a skysphere material, including its texture map, and detaches it from the mesh.
+function releaseSkysphereMaterial(state) {
+  const material = state.skysphere?.material;
+
+  if (material) {
+    disposeMaterial(material);
+    state.skysphere.material = null;
+  }
+}
+
+function disposeSkysphere(state) {
+  if (!state.skysphere) return;
+
+  state.skysphere.visible = false;
+  releaseSkysphereMaterial(state);
+}
+
+// Invalidate any in-flight background image requests, so that only callbacks
+// belonging to the most recent request are allowed to touch the scene.
+function invalidateBackgroundImageRequest(state) {
+  state.backgroundImageRequestId = (state.backgroundImageRequestId || 0) + 1;
+  return state.backgroundImageRequestId;
+}
+
+function finishLoad(state) {
+  state.loadComplete = state.scene.visible = true;
+}
+
+function loadBackgroundImage(state) {
+  const requestId = invalidateBackgroundImageRequest(state);
+
+  if (!state.backgroundImageUrl) {
+    // Clearing the image should take effect immediately, and old GPU resources should be freed
+    disposeSkysphere(state);
+
+    !state.loadComplete && finishLoad(state);
+    return;
+  }
+
+  new three.TextureLoader().load(
+    state.backgroundImageUrl,
+    texture => {
+      if (requestId !== state.backgroundImageRequestId) {
+        // The request was superseded (url changed or cleared) while it was loading
+        texture.dispose();
+        return;
+      }
+
+      texture.colorSpace = three.SRGBColorSpace;
+
+      releaseSkysphereMaterial(state);
+      state.skysphere.material = new three.MeshBasicMaterial({ map: texture, side: three.BackSide });
+      state.skysphere.visible = true;
+
+      // triggered when background image finishes loading (asynchronously to allow 1 frame to load texture)
+      state.onBackgroundImageLoaded && setTimeout(state.onBackgroundImageLoaded);
+
+      !state.loadComplete && finishLoad(state);
+    },
+    undefined,
+    () => {
+      // Don't leave the scene hidden forever if the latest request fails
+      !state.loadComplete && requestId === state.backgroundImageRequestId && finishLoad(state);
+    }
+  );
+}
 
 export default Kapsule({
   props: {
@@ -338,6 +405,12 @@ export default Kapsule({
     postProcessingComposer: state => state.postProcessingComposer,
     controls: state => state.controls,
     _destructor: function(state) {
+      // Prevent any in-flight background image request from touching the scene after teardown
+      invalidateBackgroundImageRequest(state);
+
+      // Release the sky material and texture explicitly, before the scene is emptied
+      disposeSkysphere(state);
+
       emptyObject(state.scene);
       state.controls?.dispose();
       state.renderer?.dispose();
@@ -350,7 +423,8 @@ export default Kapsule({
     camera: new three.PerspectiveCamera(),
     timer: new three.Timer(),
     tweenGroup: new TweenGroup(),
-    lastRaycasterCheck: 0
+    lastRaycasterCheck: 0,
+    backgroundImageRequestId: 0 // incremented on every background image request, to discard stale callbacks
   }),
 
   init(domNode, state, {
@@ -539,6 +613,7 @@ export default Kapsule({
         && (state.controls.maxDistance = Math.min(state.controls.maxDistance, state.skyRadius));
       state.camera.far = state.skyRadius * 2.5;
       state.camera.updateProjectionMatrix();
+      state.skysphere.geometry?.dispose(); // release the previous sphere geometry
       state.skysphere.geometry = new three.SphereGeometry(state.skyRadius);
     }
 
@@ -549,23 +624,7 @@ export default Kapsule({
     }
 
     if (changedProps.hasOwnProperty('backgroundImageUrl')) {
-      if (!state.backgroundImageUrl) {
-        state.skysphere.visible = false;
-        state.skysphere.material.map = null;
-
-        !state.loadComplete && finishLoad();
-      } else {
-        new three.TextureLoader().load(state.backgroundImageUrl, texture => {
-          texture.colorSpace = three.SRGBColorSpace;
-          state.skysphere.material = new three.MeshBasicMaterial({ map: texture, side: three.BackSide });
-          state.skysphere.visible = true;
-
-          // triggered when background image finishes loading (asynchronously to allow 1 frame to load texture)
-          state.onBackgroundImageLoaded && setTimeout(state.onBackgroundImageLoaded);
-
-          !state.loadComplete && finishLoad();
-        });
-      }
+      loadBackgroundImage(state);
     }
 
     changedProps.hasOwnProperty('showNavInfo') && (state.navInfo.style.display = state.showNavInfo ? null : 'none');
@@ -578,12 +637,6 @@ export default Kapsule({
     if (changedProps.hasOwnProperty('objects')) {
       (changedProps.objects || []).forEach(obj => state.scene.remove(obj)); // Clear the place
       state.objects.forEach(obj => state.scene.add(obj)); // Add to scene
-    }
-
-    //
-
-    function finishLoad() {
-      state.loadComplete = state.scene.visible = true;
     }
   }
 });

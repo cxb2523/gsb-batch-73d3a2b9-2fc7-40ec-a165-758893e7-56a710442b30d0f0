@@ -1,0 +1,175 @@
+<head>
+  <meta charset="utf-8" />
+  <title>three-render-objects &mdash; background image lifecycle</title>
+  <style>
+    body { margin: 0; background: #000; color: #ddd; font: 13px/1.5 system-ui, sans-serif; }
+    #myscene { position: absolute; inset: 0; }
+    #panel {
+      position: absolute; top: 12px; left: 12px; z-index: 10;
+      background: rgba(20, 20, 26, .88); border: 1px solid #333; border-radius: 8px;
+      padding: 12px 14px; max-width: 420px; backdrop-filter: blur(4px);
+    }
+    #panel h1 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+    #panel p { margin: 0 0 10px; color: #9a9aa6; }
+    #panel .row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    #panel button {
+      background: #23232c; color: #e6e6ee; border: 1px solid #3a3a46;
+      border-radius: 6px; padding: 5px 10px; cursor: pointer;
+    }
+    #panel button:hover { background: #2e2e3a; }
+    #stats { font-family: ui-monospace, monospace; font-size: 12px; color: #8fd18f; white-space: pre; }
+    #note { margin-top: 8px; font-size: 12px; color: #c8b273; }
+  </style>
+
+  <script type="importmap">{ "imports": {
+    "three": "https://esm.sh/three"
+  }}</script>
+  <script type="module">
+    import * as THREE_NS from 'three';
+    // A writable plain copy, so this example can instrument TextureLoader below.
+    // (A module namespace object is sealed and cannot be patched.)
+    window.THREE = Object.assign({}, THREE_NS);
+  </script>
+
+  <!-- Build first (`npm run build`, or keep `npm run dev` running) so this serves the patched code. -->
+  <script src="../../dist/three-render-objects.js" defer></script>
+<!--  <script src="//cdn.jsdelivr.net/npm/three-render-objects" defer></script>-->
+</head>
+
+<body>
+  <div id="myscene"></div>
+
+  <div id="panel">
+    <h1>Background image request lifecycle</h1>
+    <p>
+      Only the <em>latest</em> <code>backgroundImageUrl</code> request may update the sky or
+      trigger <code>onBackgroundImageLoaded</code>. Stale requests and cleared URLs must not.
+      Images are generated locally, and each URL has a fixed artificial load delay
+      (A = 1500ms, B = 400ms, C = 0ms) so that out-of-order completion is deterministic.
+    </p>
+
+    <div class="row">
+      <button data-act="switch">Rapid switch A&rarr;B&rarr;C</button>
+      <button data-act="switch-slow">Request A alone (slow)</button>
+      <button data-act="clear">Clear URL (while B is pending)</button>
+      <button data-act="invalid">Request broken URL</button>
+    </div>
+    <div id="stats"></div>
+    <div id="note">onLoaded only increases for successful <em>latest</em> loads</div>
+  </div>
+
+  <script type="module">
+    // --- Deterministic, offline image sources --------------------------------
+    // Inline SVG data URLs, each labelled, so the visible sky is self-describing.
+    const svgImage = (label, bg, fg) => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="512">
+         <rect width="100%" height="100%" fill="${bg}"/>
+         <text x="50%" y="50%" fill="${fg}" font-size="150" font-family="sans-serif"
+               text-anchor="middle" dominant-baseline="middle">${label}</text>
+       </svg>`
+    );
+
+    const IMAGES = {
+      A: svgImage('A', '#1e3a5f', '#cfe4ff'),
+      B: svgImage('B', '#4a2a18', '#ffd9b8'),
+      C: svgImage('C', '#173a26', '#bfffd9')
+    };
+    const BROKEN = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<not-an-image');
+    const LOAD_DELAYS = { [IMAGES.A]: 1500, [IMAGES.B]: 400, [IMAGES.C]: 0 };
+    const LABELS = new Map([[IMAGES.A, 'A'], [IMAGES.B, 'B'], [IMAGES.C, 'C'], [BROKEN, 'broken']]);
+
+    // Wraps the loader to inject the artificial delays above. The library reads
+    // `three.TextureLoader` lazily from the global THREE object at request time, so
+    // replacing it here (before any backgroundImageUrl is set) takes effect.
+    const OriginalTextureLoader = window.THREE.TextureLoader;
+    window.THREE.TextureLoader = class DelayedTextureLoader extends OriginalTextureLoader {
+      load(url, onLoad, onProgress, onError) {
+        const delay = LOAD_DELAYS[url] ?? 0;
+        return super.load(
+          url,
+          texture => {
+            texture.userData.url = url; // used by the stats panel only (Texture.url is empty for data URLs)
+            delay ? setTimeout(() => onLoad(texture), delay) : onLoad(texture);
+          },
+          onProgress,
+          onError
+        );
+      }
+    };
+
+    const THREE = window.THREE;
+
+    // --- Scene setup ---------------------------------------------------------
+    const objs = [...Array(80)].map(() => new THREE.Mesh(
+      new THREE.SphereGeometry(12, 16, 16),
+      new THREE.MeshNormalMaterial({ wireframe: true })
+    ));
+    objs.forEach(obj => {
+      ['x', 'y', 'z'].forEach(dim => obj.position[dim] = Math.random() * 600 - 300);
+    });
+
+    let loadedCount = 0;
+    let intendedUrl = null;
+
+    const ObjRender = new ThreeRenderObjects(
+      document.getElementById('myscene'),
+      { controlType: 'trackball', waitForLoadComplete: true }
+    )
+      .objects(objs)
+      .onBackgroundImageLoaded(() => { loadedCount++; renderStats(); });
+
+    const statsEl = document.getElementById('stats');
+    function renderStats() {
+      // The skysphere is the back-facing mesh created by the library.
+      const sky = ObjRender.scene().children.find(c => c.isMesh && c.material?.side === THREE.BackSide);
+      const activeUrl = sky?.material?.map?.userData?.url || null;
+      statsEl.textContent =
+        `requested : ${LABELS.get(intendedUrl) || '(none)'}\n` +
+        `displayed : ${LABELS.get(activeUrl) || '(none)'}\n` +
+        `sky       : ${sky?.visible ? 'visible' : 'hidden'}\n` +
+        `scene     : ${ObjRender.scene().visible ? 'visible' : 'hidden'}\n` +
+        `onLoaded  : ${loadedCount}`;
+    }
+
+    function setUrl(url) {
+      intendedUrl = url;
+      // Applied asynchronously by the component (debounced), so don't read state back here.
+      ObjRender.backgroundImageUrl(url);
+    }
+
+    document.getElementById('panel').addEventListener('click', ev => {
+      const act = ev.target.closest('button')?.dataset.act;
+      if (!act) return;
+
+      switch (act) {
+        case 'switch':
+          // A is slowest (1500ms) and C is immediate. These are spaced out so kapsule
+          // processes them as separate updates (it coalesces same-tick changes).
+          // Without cancellation the last-to-arrive response (A) would win.
+          setUrl(IMAGES.A);
+          setTimeout(() => setUrl(IMAGES.B), 60);
+          setTimeout(() => setUrl(IMAGES.C), 120);
+          break;
+        case 'switch-slow':
+          setUrl(IMAGES.A);
+          break;
+        case 'clear':
+          // Clear while B (400ms) is still in flight; B must never touch the sky.
+          setUrl(IMAGES.B);
+          setTimeout(() => setUrl(null), 100);
+          break;
+        case 'invalid':
+          setUrl(BROKEN); // latest request fails; scene must not stay hidden
+          break;
+      }
+    });
+
+    (function animate() {
+      ObjRender.tick();
+      renderStats(); // reflect state after the component's debounced update has been applied
+      requestAnimationFrame(animate);
+    })();
+
+    setUrl(IMAGES.A);
+  </script>
+</body>

@@ -7,6 +7,11 @@ const materialDispose = material => {
   }
 };
 
+const disposeMaterial = material => {
+  if (!material) return;
+  Array.isArray(material) ? material.forEach(disposeMaterial) : materialDispose(material);
+};
+
 const deallocate = obj => {
   if (obj.geometry) { obj.geometry.dispose(); }
   if (obj.material) { materialDispose(obj.material); }
@@ -22,4 +27,4 @@ const emptyObject = obj => {
   }
 };
 
-export { emptyObject, deallocate };
+export { emptyObject, deallocate, disposeMaterial };

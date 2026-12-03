@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "declaration": true,
+    "esModuleInterop": true,
+    "lib": ["ESNext", "dom"],
+    "target": "ESNext",
+    "module": "commonjs",
+    "emitDeclarationOnly": true,
+    "jsx": "react",
+    "downlevelIteration": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "strict": true,
+    "outDir": "../../dist",
+    "baseUrl": "../../",
+    "paths": {
+      "@config/*": ["./src/config/*"],
+      "@dispatcher/*": ["./src/dispatcher/*"],
+      "@logger/*": ["./src/logger/*"],
+      "@monkey/*": ["./src/monkey/*"],
+      "@seed/*": ["./src/seed/*"]
+    }
+  },
+  "include": ["../../src/**/*", "../../sandbox/**/*"]
+}

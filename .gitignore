@@ -4,3 +4,4 @@ coverage
 *.tgz
 .vscode
 dist-internal
+.test-build

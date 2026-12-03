@@ -2,6 +2,8 @@ import type { SoundSource } from "./SoundSource";
 
 export type PlayOptions = Omit<AudioBufferSourceOptions, "buffer">;
 
+type SoundLocation = { type: "free" } | { type: "channel"; channel: string };
+
 /**
  * Use this to play sounds. If you want to position your sounds, use a {@link SoundSource} instead.
  */
@@ -12,11 +14,12 @@ export class SoundPlayer<T extends AudioNode = AudioNode> {
      */
     public readonly node: T;
 
-    /** All free sounds (those not played on a channel). */
-    protected readonly sounds: AudioBufferSourceNode[] = [];
-
-    /** All sounds played on a channel. */
-    protected readonly channels = new Map<string, AudioBufferSourceNode>();
+    /**
+     * All currently active sounds, each mapped to the single location it belongs to.
+     * A sound is either a free sound ({@link SoundPlayer.play}) or belongs to one channel
+     * ({@link SoundPlayer.playOnChannel}), never both.
+     */
+    private readonly activeSounds = new Map<AudioBufferSourceNode, SoundLocation>();
 
     /**
      * @param node The destination node to connect {@link AudioBufferSourceNode AudioBufferSourceNodes} to.
@@ -49,7 +52,7 @@ export class SoundPlayer<T extends AudioNode = AudioNode> {
      */
     public play(audioBuffer: AudioBuffer, options?: PlayOptions) {
         const sourceNode = this.createSourceNode(audioBuffer, options);
-        this.sounds.push(sourceNode);
+        this.activeSounds.set(sourceNode, { type: "free" });
         return sourceNode;
     }
 
@@ -63,49 +66,74 @@ export class SoundPlayer<T extends AudioNode = AudioNode> {
      */
     public playOnChannel(channel: string, audioBuffer: AudioBuffer, options?: PlayOptions) {
         const sourceNode = this.createSourceNode(audioBuffer, options);
-        const current = this.channels.get(channel);
-        current?.stop();
-        this.channels.set(channel, sourceNode);
+        this.stopChannelNode(channel);
+        this.activeSounds.set(sourceNode, { type: "channel", channel });
         return sourceNode;
     }
 
     /**
      * Stop the {@link AudioBufferSourceNode} on a channel if any is currently playing.
+     * Does nothing if no sound is playing on the given channel.
      * @param channel The channel to stop.
      */
     public stopChannel(channel: string) {
-        const current = this.channels.get(channel);
-        if (current) {
-            current.stop();
-            this.channels.delete(channel);
-        }
+        this.stopChannelNode(channel);
     }
 
     /**
      * Stop all sounds.
      */
     public stopAll() {
-        for (const sound of this.sounds) sound.stop();
-        this.sounds.length = 0;
-        for (const sound of this.channels.values()) sound.stop();
-        this.channels.clear();
+        for (const sourceNode of this.activeSounds.keys()) this.releaseSourceNode(sourceNode);
+        this.activeSounds.clear();
+    }
+
+    /**
+     * Stop and release the sound currently playing on a channel (if any).
+     * @param channel The channel whose sound to stop.
+     */
+    private stopChannelNode(channel: string) {
+        const current = this.findChannelNode(channel);
+        if (current) this.releaseSourceNode(current);
+    }
+
+    /**
+     * Find the sound currently registered for a channel.
+     * @param channel The channel to look up.
+     * @returns The {@link AudioBufferSourceNode} on that channel, or undefined.
+     */
+    private findChannelNode(channel: string) {
+        for (const [sourceNode, location] of this.activeSounds) {
+            if (location.type === "channel" && location.channel === channel) return sourceNode;
+        }
+        return undefined;
+    }
+
+    /**
+     * Remove a sound from the record, stop it and disconnect it from the destination node.
+     * Only sounds that are still recorded are released, so a late "ended" event can never
+     * affect a replacement sound.
+     * @param sourceNode The {@link AudioBufferSourceNode} to release.
+     */
+    private releaseSourceNode(sourceNode: AudioBufferSourceNode) {
+        if (!this.activeSounds.delete(sourceNode)) return;
+        sourceNode.disconnect();
+        try {
+            sourceNode.stop();
+        } catch {
+            // The node may already have ended naturally, in which case stop() throws.
+        }
     }
 
     /**
      * Will be called when an {@link AudioBufferSourceNode} ended.
+     * The record is only cleaned up if the node is still registered at its own location,
+     * so a late "ended" event of a replaced or stopped node can never remove a replacement.
      * @param sourceNode The {@link AudioBufferSourceNode} node that ended.
      */
     protected onSoundEnded(sourceNode: AudioBufferSourceNode) {
-        const index = this.sounds.indexOf(sourceNode);
-        if (index >= 0) {
-            this.sounds.splice(index, 1);
-            return;
-        }
-        for (const [key, snd] of this.channels.entries()) {
-            if (snd === sourceNode) {
-                this.channels.delete(key);
-                return;
-            }
-        }
+        if (!this.activeSounds.has(sourceNode)) return;
+        this.activeSounds.delete(sourceNode);
+        sourceNode.disconnect();
     }
 }

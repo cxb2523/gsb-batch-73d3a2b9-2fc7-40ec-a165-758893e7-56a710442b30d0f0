@@ -1,0 +1,10 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "outDir": "./.test-build",
+        "types": ["node"],
+        "declaration": false
+    },
+    "include": ["src/**/*.ts", "test/**/*.ts", "test-helpers/**/*.ts"],
+    "exclude": ["dist", "example", ".test-build"]
+}

@@ -29,6 +29,7 @@
   ],
   "scripts": {
     "build": "rimraf dist && tsc -p tsconfig-build.json",
+    "test": "rimraf .test-build && tsc -p tsconfig.test.json && node --test \".test-build/test/**/*.test.js\"",
     "build:api": "rimraf dist-internal/api && typedoc src",
     "build:docs": "rimraf dist-internal && npm run build:api && npm run build:example:prod && mono-docs . build",
     "build:example:base": "tsc && vite build example --outDir ../dist-internal/example --emptyOutDir",
@@ -50,6 +51,7 @@
     "@lusito/mono-docs": "^0.16.0",
     "@lusito/prettier-config": "^3.1.0",
     "@lusito/tsconfig": "^1.0.2",
+    "@types/node": "^20.19.43",
     "eslint-plugin-jest": "^28.5.0",
     "eslint-plugin-jsdoc": "^48.2.7",
     "nodemon": "^3.1.2",

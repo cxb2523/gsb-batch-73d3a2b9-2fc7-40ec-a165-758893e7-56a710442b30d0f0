@@ -16,6 +16,16 @@
         G.collidable(this);
     };
 
+    Bullet.prototype.reset = function reset() {
+        G.autoMoveable.deregister(this);
+        G.collidable.deregister(this);
+        G.rectRenderable.deregister(this);
+
+        G.positionable(this, 0, 0, WIDTH, HEIGHT);
+        this.speed = SPEED;
+        this.direction = G.autoMoveable.direction.LEFT;
+    };
+
     Bullet.prototype.onCollision = function onCollision(entity) {
         if (entity instanceof G.Glitch) {
             G.entityPool.reset(this);

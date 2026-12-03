@@ -7,4 +7,8 @@
 
         G.captureSystem.register(entity);
     };
+
+    G.capturable.deregister = function deregister(entity) {
+        G.captureSystem.deregister(entity);
+    };
 }());

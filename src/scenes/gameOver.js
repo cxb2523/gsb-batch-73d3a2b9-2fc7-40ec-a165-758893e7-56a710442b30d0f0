@@ -3,16 +3,20 @@
 
     G.scenes.gameOver = {
         start: function start() {
-            G.audio.playTrack('gameOver');
-            G.entityPool.getSingleton('gameOver');
+            G.scenes.current = 'gameOver';
+            G.audio.playTrack('gameOver', function onTrackStop() {
+                if (G.scenes.current !== 'gameOver') {
+                    return;
+                }
 
-            G.audio.onTrackStop = function onTrackStop() {
                 G.scenes.gameOver.end();
                 G.scenes.title.start();
-            };
+            });
+            G.entityPool.getSingleton('gameOver');
         },
 
         end: function end() {
+            G.scenes.current = null;
             G.entityPool.resetSingleton('gameOver');
             G.entityPool.resetSingleton('hud');
             G.gameState.reset();

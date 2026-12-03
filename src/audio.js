@@ -58,13 +58,29 @@
 
     var nanoTunes = new NT(instruments, tracks, context);
 
+    // Per-request callback: only the owner that started the current playback
+    // can receive its stop event, so stale scenes can never be resumed.
+    var onTrackStop = null;
+
     nanoTunes.onStop = function onStop() {
-        G.audio.onTrackStop && G.audio.onTrackStop();
+        var callback = onTrackStop;
+
+        onTrackStop = null;
+
+        callback && callback();
     };
 
     G.audio = {
-        playTrack: function playTrack(name) {
+        playTrack: function playTrack(name, callback) {
+            // Disarm while starting: if playing stops the previous track
+            // synchronously, that stop must not fire the new callback.
+            onTrackStop = null;
             nanoTunes.play(name);
+            onTrackStop = callback || null;
+        },
+
+        cancelTrackCallback: function cancelTrackCallback() {
+            onTrackStop = null;
         },
 
         jump: function jump() {

@@ -7,6 +7,10 @@
         G.keyboardMoveSystem.register(entity);
     };
 
+    G.keyboardMoveable.deregister = function deregister(entity) {
+        G.keyboardMoveSystem.deregister(entity);
+    };
+
     G.keyboardMoveable.direction = {
         LEFT: -1,
         RIGHT: 1

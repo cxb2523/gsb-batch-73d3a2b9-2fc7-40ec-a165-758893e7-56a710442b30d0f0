@@ -8,6 +8,7 @@
 
     G.scenes.title = {
         start: function start() {
+            G.scenes.current = 'title';
             G.audio.playTrack('title');
             this.button = G.entityPool.get('button');
 
@@ -22,6 +23,7 @@
         },
 
         end: function end() {
+            G.scenes.current = null;
             G.entityPool.reset(this.button);
             G.entityPool.resetSingleton('background');
             G.entityPool.resetSingleton('logo');

@@ -20,6 +20,22 @@
         G.bounceable(this);
         G.hurtable(this, HEALTH);
         G.collidable(this);
+
+        this.isDefeated = false;
+    };
+
+    Glitch.prototype.reset = function reset() {
+        G.shrinkable.deregister(this);
+        G.autoMoveable.deregister(this);
+        G.bounceable.deregister(this);
+        G.collidable.deregister(this);
+
+        G.positionable(this, X, Y, WIDTH, HEIGHT);
+        G.hurtable(this, HEALTH);
+        this.speed = SPEED;
+        this.direction = G.autoMoveable.direction.LEFT;
+        this.image = G.images.glitch;
+        this.isDefeated = false;
     };
 
     Glitch.prototype.onCollision = function onCollision(entity) {
@@ -28,19 +44,18 @@
             this.health--; // TODO - stop leaky abstraction
         }
 
-        if (this.health === 0) {
+        if (this.health === 0 && !this.isDefeated) {
+            this.isDefeated = true;
             G.collidable.deregister(this);
             G.imageRenderable(this, G.images.glitchShot);
             G.shrinkable(this);
             G.gameState.onBossDefeated();
 
             // TODO: this probably shouldn't live here
-            G.audio.playTrack('snippet');
-
-            G.audio.onTrackStop = function onTrackStop() {
+            G.audio.playTrack('snippet', function onTrackStop() {
                 G.scenes.boss.end();
                 G.scenes.hacking.start();
-            };
+            });
         }
     };
 

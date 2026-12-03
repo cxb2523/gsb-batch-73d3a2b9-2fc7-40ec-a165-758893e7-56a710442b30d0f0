@@ -29,6 +29,29 @@
         G.collidable(this);
     };
 
+    Player.prototype.reset = function reset() {
+        G.spriteAnimatable.deregister(this);
+        G.keyboardMoveable.deregister(this);
+        G.jumping.deregister(this);
+        G.shooting.deregister(this);
+        G.collidable.deregister(this);
+        G.flashing.deregister(this);
+        G.invincible.deregister(this);
+
+        G.positionable(this, X, Y, WIDTH, HEIGHT);
+        G.hurtable(this, HEALTH);
+        this.speed = SPEED;
+        this.baseY = Y;
+        this.jumpSpeed = JUMP_SPEED;
+        this.direction = G.keyboardMoveable.direction.LEFT;
+        this.isMoving = false;
+        this.isJumping = false;
+        this.isHidden = false;
+        this.flashStartMs = undefined;
+        this.lastFlashTimeMs = undefined;
+        this.image = this.getSprite();
+    };
+
     Player.prototype.getSprite = function getSprite() {
         if (this.direction === G.keyboardMoveable.direction.LEFT) {
             return G.spriteSheets.playerStationary.get(0);

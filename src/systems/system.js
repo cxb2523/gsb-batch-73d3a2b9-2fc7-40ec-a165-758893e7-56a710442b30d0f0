@@ -19,16 +19,22 @@ G.system = {
         var index = this._entities.indexOf(entity);
 
         if (index > -1) {
-            this._entities = this._entities.filter(function (e) {
-                return entity != e;
-            });
+            // Mutate in place: entity resets can happen while a system
+            // is iterating, and swapping the array would invalidate
+            // the loop's index/entity correspondence.
+            this._entities.splice(index, 1);
         }
     },
 
     update: function update(timestamp) {
-        for (var i in this._entities) {
-            if (this._entities[i] && this._entities[i].isActive) {
-                this.next(this._entities[i], timestamp);
+        // Snapshot the list: entity callbacks may register/deregister
+        // entities (e.g. a scene switch firing inside onCapture), and
+        // mutating the live list mid-iteration can skip entities.
+        var entities = this._entities.concat();
+
+        for (var i = 0; i < entities.length; i++) {
+            if (entities[i] && entities[i].isActive) {
+                this.next(entities[i], timestamp);
             }
         }
     }

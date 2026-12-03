@@ -14,6 +14,10 @@
 
     G.scenes = {};
 
+    // Name of the currently running scene; scene callbacks validate
+    // against it so a stale async event cannot restart an old scene.
+    G.scenes.current = null;
+
     G.renderingCanvas.width = G.constants.PIXEL_WIDTH;
 	G.renderingCanvas.height = G.constants.PIXEL_HEIGHT;
 

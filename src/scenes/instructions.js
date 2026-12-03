@@ -8,6 +8,8 @@
 
     G.scenes.instructions = {
         start: function start() {
+            G.scenes.current = 'instructions';
+            G.keyboard.clear();
             this.button = G.entityPool.get('button');
 
             // because my MVP doesn't suppport line breaks LOL'
@@ -28,6 +30,7 @@
         },
 
         end: function end() {
+            G.scenes.current = null;
             G.entityPool.resetSingleton('instructionsTitle');
             G.entityPool.resetSingleton('instructionsFirstLine');
             G.entityPool.resetSingleton('instructionsSecondLine');

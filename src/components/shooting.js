@@ -7,4 +7,8 @@
 
         G.shootSystem.register(entity);
     };
+
+    G.shooting.deregister = function deregister(entity) {
+        G.shootSystem.deregister(entity);
+    };
 }());

@@ -15,7 +15,11 @@
                 G.gameState.level++;
             }
 
-            if (G.gameState.level % G.constants.BOSS_LEVEL_INTERVAL === 0) {
+            // Bosses only start from Hacking. A boss defeat also adds score
+            // and can cross a level threshold, which must not restart the
+            // boss fight that was just won.
+            if (G.scenes.current === 'hacking' &&
+                G.gameState.level % G.constants.BOSS_LEVEL_INTERVAL === 0) {
                 G.scenes.hacking.end();
                 G.scenes.boss.start();
             }

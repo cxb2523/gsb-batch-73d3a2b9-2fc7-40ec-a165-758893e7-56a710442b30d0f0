@@ -73,6 +73,10 @@
                 var group = this._entities[name];
                 var entity = group.items[group.position];
 
+                // Always hand out a clean entity; reusing pooled entities
+                // must not carry over speed/position/component state.
+                this.reset(entity);
+
                 entity.name = name;
                 entity.isActive = true;
                 group.position = group.position === group.items.length - 1 ? 0 : group.position + 1;
@@ -83,25 +87,37 @@
             getSingleton: function getSingleton(name) {
                 var entity = this._entities.singletons[name];
 
+                this.reset(entity);
+
                 entity.isActive = true;
                 return entity;
             },
 
             reset: function reset(entity) {
+                // Entities restore their own initial properties and
+                // deregister any lingering components here.
+                if (entity.reset) {
+                    entity.reset();
+                }
+
                 entity.isActive = false;
             },
 
             resetGroup: function resetGroup(groupName) {
-                var groupItems = this._entities[groupName].items;
+                var group = this._entities[groupName];
 
-                for (var i = 0; i < groupItems.length; i++) {
-                    this.reset(groupItems[i]);
+                this.resetGroupItems(group.items);
+                group.position = 0;
+            },
+
+            resetGroupItems: function resetGroupItems(items) {
+                for (var i = 0; i < items.length; i++) {
+                    this.reset(items[i]);
                 }
             },
 
             resetSingleton: function resetSingleton(name) {
-                var entity = this._entities.singletons[name];
-                entity.isActive = false;
+                this.reset(this._entities.singletons[name]);
             }
         };
 

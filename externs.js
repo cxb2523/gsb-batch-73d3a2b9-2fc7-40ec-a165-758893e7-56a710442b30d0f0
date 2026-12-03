@@ -62,7 +62,9 @@ var keyboard = {
         ArrowRight: false,
         a: false,
         s: false
-    }
+    },
+
+    clear: function () {}
 };
 
 var instruments = {
@@ -105,7 +107,8 @@ NT.prototype.onStop = function () {}
 
 var audio = {
     start: function () {},
-    onTrackStop: function () {}
+    playTrack: function (name, callback) {},
+    cancelTrackCallback: function () {}
 };
 
 var images = {

@@ -7,4 +7,8 @@
 
         G.jumpSystem.register(entity);
     };
+
+    G.jumping.deregister = function deregister(entity) {
+        G.jumpSystem.deregister(entity);
+    };
 }());

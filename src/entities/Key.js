@@ -18,6 +18,20 @@
         G.capturable(this, G.keyboard.supportedKeys[keyIndex]);
     };
 
+    Key.prototype.reset = function reset() {
+        G.shrinkable.deregister(this);
+        G.autoMoveable.deregister(this);
+        G.imageRenderable.deregister(this);
+        G.capturable.deregister(this);
+
+        G.positionable(this, 0, 0, WIDTH, HEIGHT);
+        this.speed = G.computations.computeKeySpeed;
+        this.direction = G.autoMoveable.direction.LEFT;
+        this.key = null;
+        this.isCaptured = false;
+        this.image = null;
+    };
+
     Key.prototype.onCapture = function onCapture() {
         G.gameState.increaseScore();
         G.audio.capture();

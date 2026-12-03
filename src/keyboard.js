@@ -21,8 +21,13 @@
             s: false
         },
 
+        // Keys held down at the moment of a scene switch are ignored
+        // until released, so the new scene cannot react to a stale keydown.
+        _suppressedKeys: {},
+
         init: function(target) {
             this._activeKeys = {};
+            this._suppressedKeys = {};
 
             for (var i = 0; i < this.supportedKeys.length; i++) {
                 this._activeKeys[this.supportedKeys[i]] = false;
@@ -35,6 +40,18 @@
             target.addEventListener('keyup', function (e) {
                 keyboard._updateKey(e.key, false);
             });
+        },
+
+        clear: function clear() {
+            for (var i = 0; i < this.supportedKeys.length; i++) {
+                var keyName = this.supportedKeys[i];
+
+                if (this._activeKeys[keyName]) {
+                    this._suppressedKeys[keyName] = true;
+                }
+
+                this._activeKeys[keyName] = false;
+            }
         },
 
         isPressed(keyName) {
@@ -53,6 +70,16 @@
         _updateKey(keyName, isActive) {
             // workaround for case-sensitive key bug
             keyName = keyName.indexOf('Arrow') !== -1 ? keyName : keyName.toLowerCase();
+
+            if (this._suppressedKeys[keyName] && isActive) {
+                // held since before the scene switch: wait for keyup
+                return;
+            }
+
+            if (!isActive) {
+                this._suppressedKeys[keyName] = false;
+            }
+
             this._activeKeys[keyName] = isActive;
         }
     };

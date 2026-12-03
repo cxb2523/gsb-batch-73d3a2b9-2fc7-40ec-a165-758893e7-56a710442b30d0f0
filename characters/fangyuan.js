@@ -12,6 +12,9 @@ function cicadaRewind(f, s){
     r.u.x=r.x; r.u.y=r.y; r.u.shield=r.shield;
     r.u.hp=Math.min(r.u.maxHp, r.hp);                       // 死者也会被拉回来 → 复活
   }
+  // 机制私有进度（如菌落的累计掉血/已用分裂次数）随单位一起回退，
+  // 快照之后才分裂出的细胞由机制自己撤销（见 mechanics/mitosis.js 的 rewind）
+  mechRewind(snap.list);
   f.sk.uses++; f.sk.flash=0.5; f.sk.t=s.cd;
   f.sk.hist=[];                                             // 回溯后历史作废，重新积累
   return true;
@@ -27,7 +30,8 @@ registerSkill('chronoCicada', {
   // 之后 onWipe 发动时会一路退回那个时间点（实测退了 8~12 秒，而规格只有 1~5 秒）。
   tickAlways(f, dt, s){
     if(!f.sk.hist) f.sk.hist=[];
-    f.sk.hist.push({ t:battleT, list:fighters.map(u=>({u, x:u.x, y:u.y, hp:u.hp, shield:u.shield})) });
+    f.sk.hist.push({ t:battleT, list:fighters.map(u=>({u, x:u.x, y:u.y, hp:u.hp, shield:u.shield,
+      mech:mechSnapState(u) })) });
     const maxBack = s.depths[0];
     while(f.sk.hist.length && battleT - f.sk.hist[0].t > maxBack + 0.5) f.sk.hist.shift();
   },

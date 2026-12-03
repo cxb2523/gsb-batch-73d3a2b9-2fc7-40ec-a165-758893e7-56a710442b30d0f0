@@ -149,6 +149,7 @@ js/emblems.js       ← 角色图腾（纯 Canvas 矢量，零素材）
 mechanics/*.js      ← 可插拔机制（如 mitosis 细胞分裂），用引擎钩子实现，不改引擎
 characters/*.js     ← 一个角色一个文件（数据 + 英文翻译 + 自己的技能实现）
 maps/*.js           ← 一张地图一个文件 × 8
+tests/*.js          ← 本地验证脚本（node 运行，加载真实引擎代码）
 
 cover.html          ← 工具：生成 itch.io 封面图（不是游戏的一部分）
 logo.html           ← 工具：生成 logo / 字标 / favicon
@@ -205,6 +206,18 @@ registerMap({ id:'x', name:'名字', nameEn:'Name', w:400, h:600,
 - No dependencies, no build step.
 - Circle-circle collision (no physics engine needed — balls are circles).
 - Deterministic-enough simulation; the headless test loop reuses the exact game update code, so the balance lab matches real play.
+
+### ✅ Local verification / 本地验证
+
+`tests/mitosis-rewind.test.js` verifies the mitosis × Spring Autumn Cicada interaction (colony progress must rewind together with cell HP). It loads the **real** engine + mechanic + hero sources into a Node `vm` sandbox (only a minimal DOM stub), so it exercises the shipping code, not a copy:
+
+```bash
+node tests/mitosis-rewind.test.js
+# Windows without node on PATH:
+# "/c/Program Files/nodejs/node.exe" tests/mitosis-rewind.test.js
+```
+
+It covers: colony damage/split-count rewinding to the snapshot; post-snapshot cells being erased; total HP conserved; further damage still splitting on the new tier; reverted HP never re-triggering a spent tier; split cells sharing the mother's colony reference; `maxSplits`/`cap` still honoured; Fang Yuan's own growth surviving the rewind; and a 25-second full-engine match asserting the `cells + colony.dmg = maxHp` invariant on every frame.
 
 ---
 

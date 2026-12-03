@@ -27,9 +27,10 @@ const TURN_RADIUS = 34;    // 允许的最大转弯半径(px)：转向率按 速
    ===================================================================== */
 const ROSTER=[];            // 由 characters/*.js 注册
 const SKILLS={};             // 技能注册表：type -> {ai,init,state,cd,badges,tick,draw}
-const MECH={};               // 机制注册表：name -> {init,onHurt,onAllyTouch,draw}（见 mechanics/*.js）
+const MECH={};               // 机制注册表：name -> {init,onHurt,onAllyTouch,draw,snap,rewind}（见 mechanics/*.js）
 const MAPS=[];               // 地图注册表
 let pendingSpawns=[];        // 机制在碰撞循环中要新增的单位，循环结束后统一并入 fighters（避免边遍历边改数组）
+let pendingPrunes=[];        // 回溯时要抹掉的单位（快照后才分裂出的细胞），本帧末统一移除
 function registerHero(h){ ROSTER.push(h); }
 function registerSkill(type,def){ SKILLS[type]=def; }
 function registerMap(m){ MAPS.push(m); }
@@ -38,6 +39,36 @@ function registerMap(m){ MAPS.push(m); }
 function registerMechanic(name,def){ MECH[name]=def; }
 // 供机制文件调用：登记一个待生成单位（本帧碰撞循环结束后并入战场）
 function spawnUnit(u){ pendingSpawns.push(u); }
+// 机制 × 全场回溯：机制可选实现 snap(f,p) 保存私有进度、rewind(snapList,all) 恢复。
+// 回溯者（如春秋蝉）拍快照/复原战场时调用下面两个入口，机制据此把内部状态一并带回，
+// 避免"单位血量回退了、机制进度却没回退"的割裂（例：菌落的累计掉血与分裂档位）。
+function mechSnapState(u){ const d=u.mechDef; return d && d.snap ? d.snap(u, u.mechP) : null; }
+function mechRewind(snapList){
+  const done=new Set();
+  // all = 已在战场上的单位 + 还在 pendingSpawns 里没并入的（本帧技能阶段才分裂出的），
+  // 后者也要能被回溯抹掉，否则"快照后才分裂出的细胞"会漏网。
+  const all = fighters.concat(pendingSpawns);
+  for(const r of snapList){
+    const d=r.u.mechDef;
+    if(r.mech && d && d.rewind && !done.has(d)){ done.add(d); d.rewind(snapList, all); }
+  }
+}
+// 由机制在回溯里登记要永久抹掉的单位（如快照之后才分裂出的细胞），本帧末统一从 fighters 移除。
+// 注：回溯发生的那条分支里，被抹掉的单位已是不复存在的"过去"，直接移除比留 0 血僵尸更干净。
+function pruneUnit(u){ if(u) pendingPrunes.push(u); }
+// 把本帧登记的新单位并入战场（碰撞循环/技能阶段结束后各调一次，避免边遍历边改数组）
+function flushSpawns(){
+  if(!pendingSpawns.length) return;
+  for(const u of pendingSpawns) fighters.push(u);
+  pendingSpawns=[];
+}
+function applyPendingPrunes(){
+  if(!pendingPrunes.length) return;
+  const gone=new Set(pendingPrunes); pendingPrunes=[];
+  fighters=fighters.filter(u=> !gone.has(u));
+  // 被回溯抹掉的单位若还在待并入队列里，也一并丢弃（它属于被抹掉的那条时间线）
+  if(pendingSpawns.length) pendingSpawns=pendingSpawns.filter(u=> !gone.has(u));
+}
 
 /* =====================================================================
    3) 胜率存储  —— 只存 {场数, 胜数}，不存每一局，最省空间
@@ -375,7 +406,8 @@ const MATCH_MAX=60;   // 单局上限(秒)，防止双护盾流等无限僵持
 function tier(kind, key){ return M[kind][key]; }
 
 class Fighter{
-  constructor(c, team, x, y){
+  // sharedColony：机制分裂出子单位时传入母单位的菌落引用，直接共用而不各自新建
+  constructor(c, team, x, y, sharedColony){
     this.c=c; this.team=team; this.id=c.id;
     this.r = tier('size', c.size);
     // 血量/撞击：默认走档位；也允许 hpRaw/contactRaw 直接给精确值（机制型角色用）
@@ -413,7 +445,8 @@ class Fighter{
     // 机制插件：角色声明 mechanic:'名字' 即挂上（见 mechanics/*.js 与 registerMechanic）
     this.mechDef = c.mechanic ? (MECH[c.mechanic]||null) : null;
     this.mechP   = c.mechParams || {};
-    if(this.mechDef && this.mechDef.init) this.mechDef.init(this, this.mechP);
+    if(this.mechDef && this.mechDef.init && !sharedColony) this.mechDef.init(this, this.mechP);
+    if(sharedColony) this.colony = sharedColony;   // 分裂产物：共用母细胞的菌落引用，不再新建
   }
   alive(){ return this.hp>0; }
   curSpeed(){ return this.slowT>0 ? this.speed*this.slowMul : this.speed; }
@@ -426,7 +459,7 @@ class Fighter{
 }
 
 function startBattle(){
-  fighters=[]; projectiles=[]; swords=[]; explosions=[]; meteors=[]; bullets=[]; bolts=[]; pendingSpawns=[]; battleT=0;
+  fighters=[]; projectiles=[]; swords=[]; explosions=[]; meteors=[]; bullets=[]; bolts=[]; pendingSpawns=[]; pendingPrunes=[]; battleT=0;
   const spawn=(ids, side, x)=>{ ids.forEach((id,i)=>{
     const c=ROSTER.find(cc=>cc.id===id), yy=H*(i+1)/(ids.length+1);
     fighters.push(new Fighter(c, side, x, yy)); }); };
@@ -466,7 +499,7 @@ function runHeadlessMatch(idL, idR, ts){
   for(let i=0;i<ts;i++){ const yy=H*(i+1)/(ts+1);
     fighters.push(new Fighter(cL,'L',W*0.22,yy));
     fighters.push(new Fighter(cR,'R',W*0.78,yy)); }
-  projectiles=[]; swords=[]; explosions=[]; meteors=[]; bullets=[]; bolts=[]; pendingSpawns=[]; battleT=0; headless=true;
+  projectiles=[]; swords=[]; explosions=[]; meteors=[]; bullets=[]; bolts=[]; pendingSpawns=[]; pendingPrunes=[]; battleT=0; headless=true;
   const maxSteps=Math.ceil(MATCH_MAX/0.016)+5;
   let winner='draw';
   for(let s=0;s<maxSteps;s++){
@@ -652,16 +685,23 @@ function update(dt){
       }
     }
   }
-  // 机制在碰撞循环里登记的新单位，此刻统一并入战场（避免边遍历边改 fighters）
-  if(pendingSpawns.length){ for(const u of pendingSpawns) fighters.push(u); pendingSpawns=[]; }
+  // 机制在碰撞循环/技能阶段登记的新单位，此刻统一并入战场（避免边遍历边改 fighters）
+  flushSpawns();
   // --- 技能（石化时无法施放）---
   for(const f of fighters){ if(f.alive() && f.stunT<=0) tickSkill(f, dt); }
+  // 技能施放（可能触发分裂/回溯）后立刻并入新细胞、移出被抹掉的单位，
+  // 再让 tickAlways 拍快照——否则快照会拍到"母细胞半血、子细胞还没进场"的不自洽菌落，
+  // 基于这种快照的回溯再把血量拉回去，总血量就不守恒了。
+  flushSpawns();
+  applyPendingPrunes();
   // 少数机制在持有者阵亡后仍需每帧运行（春秋蝉要持续记录全场快照，
   // 否则他一死快照就停更，回溯深度会变成"退回我死的那一刻"而不是规定的 n 秒）
   for(const f of fighters){
     const d=SKILLS[f.c.skill.type];
     if(d && d.tickAlways) d.tickAlways(f, dt, f.c.skill);
   }
+  // tickAlways 阶段若也发生分裂（自伤情形），拍完快照再并入，保证下一帧一致
+  flushSpawns();
   // --- 投掷物（火莲/暗器）---
   updateProjectiles(dt);
   // --- 御剑激射 ---
@@ -672,6 +712,9 @@ function update(dt){
   updateExplosions(dt);
   // --- 陨石 ---
   updateMeteors(dt);
+  // 投掷物/子弹等阶段也可能触发分裂。统一并入，保证每帧结束后菌落细胞都已就位——
+  // 否则"母细胞已半血、子细胞还压在待生成队列里"会有一帧的记账缺口。
+  flushSpawns();
   // --- 逆天改命：必须在结算之前，否则同帧就被判负了 ---
   for(const f of fighters){
     if(f.hp<=0 && f.c.revive && !f.revived){

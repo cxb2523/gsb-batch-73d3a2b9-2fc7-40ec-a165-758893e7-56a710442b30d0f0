@@ -34,53 +34,73 @@ export class BeatEngine {
   }
 
   set machine(value: IMachine) {
-    if (value !== this._machine) {
-      this._machine = value;
-      this.machineDisposers.forEach((disposer) => disposer());
-      this.machineDisposers = [];
-      for (const player of Array.from(this.instrumentPlayers.values())) {
-        player.dispose();
-      }
-      this.instrumentPlayers.clear();
+    if (value === this._machine) {
+      return;
+    }
 
-      if (!this.machine) {
-        return;
-      }
-      if (this.playing) {
-        this.stop();
-        this.play();
-      }
+    // Capture the playback state before tearing anything down, so a machine
+    // switch while playing keeps playing (seamless hot swap), while a switch
+    // while stopped never starts the audio scheduling.
+    const wasPlaying = this.playing;
+    if (wasPlaying) {
+      // Halt the transport: clears the reschedule timer and the beat
+      // indicator animation frame, stops every scheduled source, and resets
+      // the sample index / audio time offset so no state of the old machine
+      // (including its BPM offset) leaks into the new one.
+      this.stop();
+    }
 
-      this.machineDisposers.push(
-        observe(this.machine, 'bpm', ({ oldValue, newValue }) => {
-          if (this.playing) {
-            if (this.interval) {
-              clearTimeout(this.interval);
-            }
-            const currentAudioTime = this.mixer.getCurrentTime();
-            if (oldValue != null) {
-              this.audioTimeDelta = (currentAudioTime + this.audioTimeDelta) * (oldValue / newValue) - currentAudioTime;
-            }
-            this.nextSampleIndex = Math.ceil(this.getBeatIndex() * 2);
-            this.stopAllInstruments();
-            this.scheduleBuffers();
+    // Detach the old machine's observers (bpm/keyNote/activeProgram) so they
+    // can no longer trigger rescheduling, and dispose of the old instrument
+    // players, stopping and releasing their scheduled-but-not-played sources.
+    this.machineDisposers.forEach((disposer) => disposer());
+    this.machineDisposers = [];
+    for (const player of Array.from(this.instrumentPlayers.values())) {
+      player.dispose();
+    }
+    this.instrumentPlayers.clear();
+
+    this._machine = value;
+    if (!this.machine) {
+      return;
+    }
+
+    this.machineDisposers.push(
+      observe(this.machine, 'bpm', ({ oldValue, newValue }) => {
+        if (this.playing) {
+          if (this.interval) {
+            clearTimeout(this.interval);
           }
-        }),
+          const currentAudioTime = this.mixer.getCurrentTime();
+          if (oldValue != null) {
+            this.audioTimeDelta = (currentAudioTime + this.audioTimeDelta) * (oldValue / newValue) - currentAudioTime;
+          }
+          this.nextSampleIndex = Math.ceil(this.getBeatIndex() * 2);
+          this.stopAllInstruments();
+          this.scheduleBuffers();
+        }
+      }),
 
-        observe(this.machine, 'keyNote', () => {
-          if (this.playing) {
-            for (const instrument of this.machine.instruments) {
-              if (!instrument.keyedInstrument) {
-                continue;
-              }
-              const player = this.instrumentPlayers.get(instrument);
-              if (player) {
-                this.rescheduleInstrument(instrument, player);
-              }
+      observe(this.machine, 'keyNote', () => {
+        if (this.playing) {
+          for (const instrument of this.machine.instruments) {
+            if (!instrument.keyedInstrument) {
+              continue;
+            }
+            const player = this.instrumentPlayers.get(instrument);
+            if (player) {
+              this.rescheduleInstrument(instrument, player);
             }
           }
-        }),
-      );
+        }
+      }),
+    );
+
+    if (wasPlaying) {
+      // Restart the transport for the new machine: playback continues and the
+      // beat indicator re-aligns to the new machine's first beat, using its
+      // own BPM/flavor timing.
+      this.play();
     }
   }
 
@@ -194,6 +214,7 @@ export class BeatEngine {
     this.mixer.reset();
     this.audioTimeDelta = 0;
     this.nextSampleIndex = 0;
+    this.beat = 0;
   }
 
   @computed
@@ -211,6 +232,10 @@ export class BeatEngine {
   }
 
   private beatTick() {
+    if (!this.machine) {
+      this.animationFrameRequest = null;
+      return;
+    }
     this.beat = this.getBeatIndex();
     this.animationFrameRequest = requestAnimationFrame(() => this.beatTick());
   }

@@ -34,13 +34,21 @@ export interface IBeatMachineUIProps {
 export const BeatMachineUI = observer(({ machines }: IBeatMachineUIProps) => {
   const { salsa, merengue } = machines;
   const engine = useBeatEngine();
-  const [machine, setMachine] = useState(observable(salsa));
+  const [machine, setMachine] = useState(() => observable(salsa));
 
   useEffect(() => {
     if (engine && machine) {
       engine.machine = machine;
     }
   }, [engine, machine]);
+
+  // Switching styles hot-swaps the machine in the beat engine. Re-selecting
+  // the already active style must not interrupt playback, so it is a no-op.
+  const selectMachine = (next: IMachine) => {
+    if (next.flavor !== machine.flavor) {
+      setMachine(observable(next));
+    }
+  };
 
   const beatCount = machine.flavor === 'Merengue' ? 4 : 8;
   const beatDivider = machine.flavor === 'Merengue' ? 2 : 1;
@@ -118,13 +126,13 @@ export const BeatMachineUI = observer(({ machines }: IBeatMachineUIProps) => {
             {engine && salsa && merengue && (
               <ButtonGroup variant="text" color="primary" aria-label="Music style">
                 <Button
-                  onClick={() => setMachine(observable(salsa))}
+                  onClick={() => selectMachine(salsa)}
                   variant={machine.flavor === 'Salsa' ? 'contained' : undefined}
                 >
                   Salsa
                 </Button>
                 <Button
-                  onClick={() => setMachine(observable(merengue))}
+                  onClick={() => selectMachine(merengue)}
                   variant={machine.flavor === 'Merengue' ? 'contained' : undefined}
                 >
                   Merengue

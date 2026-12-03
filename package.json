@@ -6,7 +6,8 @@
     "dev": "next dev -p 3009",
     "build": "next build",
     "start": "next start",
-    "export": "next export"
+    "export": "next export",
+    "test:hot-swap": "tsc engine/beat-engine.ts engine/audio-backend.ts engine/instrument-player.ts engine/machine.ts engine/machine-interfaces.ts --outDir temp-build --module commonjs --target es2017 --experimentalDecorators --moduleResolution node --skipLibCheck && node scripts/verify-hot-swap.js"
   },
   "dependencies": {
     "@material-ui/core": "^4.11.0",

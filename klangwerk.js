@@ -4,6 +4,8 @@ import { stimme, REICHWEITE } from "./klangbank.js";
 import { GAENGE, ACHSE, LEERLAUF, ROTBEREICH, ladeZiel, traegeNach } from "./motorwerk.js";
 
 const HOECHSTENS = 26;
+const AUSKLANG = 0.22;               // s: erst ausblenden, dann stoppen und trennen (kein Klick)
+const AUSKLANG_REST = 0.12;          // s: Puffer nach dem Ausblenden bis zum Trennen
 const AUS_TEIL = {
   duese: "duese", rakete: "rakete", propeller: "propeller", nebel: "nebel", rauchwerfer: "zischen", feuerloescher: "zischen",
   fackel: "fackel", funken: "funken", plasma: "plasma", nox: "nox", laser: "laser", schild: "schild", stoersender: "stoer"
@@ -260,12 +262,62 @@ export function erzeugeKlangwerk(camera) {
     if (erde && hoehe < 40 && tempo < 14 && dunkel) effekt("grille", { pan: Math.random() * 1.6 - 0.8, staerke: 0.5 + Math.random() * 0.5 });
   }
 
-  function weg(id, t) {
-    const x = stimmen.get(id);
-    stimmen.delete(id);
-    x.laut.gain.setTargetAtTime(0, t, 0.05);
-    x.ton.ende(t + 0.4);
-    setTimeout(() => x.aus.disconnect(), 600);
+  // Stimmen, die gerade ausklingen: erst nach dem Ausblenden stoppen, dann vom Bus trennen.
+  const ausklingend = new Set();
+
+  function trenne(x) {
+    if (x.getrennt) return;
+    x.getrennt = true;
+    try { x.aus.disconnect(); } catch {}
+  }
+
+  // Audio-Uhr weiterdrehen: fällige Ausklänge endgültig trennen. Stimmen eines inzwischen
+  // abgelösten Kontexts können nie wieder klingen und werden sofort getrennt.
+  function raeumeAuf(t) {
+    for (const x of ausklingend) {
+      if (x.ctx === anschluss && t < x.trennen) continue;
+      trenne(x);
+      ausklingend.delete(x);
+    }
+    // Notbremse gegen Aufstau (z.B. Takten durch schnelles Stumm/Leise-Schalten): die ältesten
+    // Ausklänge sofort trennen. Sie klingen zu diesem Zeitpunkt bereits fast oder ganz lautlos.
+    if (ausklingend.size > HOECHSTENS * 2) {
+      for (const x of ausklingend) {
+        if (ausklingend.size <= HOECHSTENS * 2) break;
+        trenne(x);
+        ausklingend.delete(x);
+      }
+    }
+  }
+
+  // Sanft ausblenden, erst danach die Quellen stoppen und den Knoten vom Bus trennen.
+  function verabschiede(x, t) {
+    if (x.ausklingt || x.getrennt) return;
+    // immer auf der Uhr des eigenen Kontexts planen (beim Buswechsel kann sich der Rahmen ändern)
+    if (x.ctx && typeof x.ctx.currentTime === "number") t = x.ctx.currentTime;
+    x.ausklingt = true;
+    ausklingend.add(x);
+    const g = x.laut.gain;
+    try {
+      if (g.cancelAndHoldAtTime) g.cancelAndHoldAtTime(t);
+      else { g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); }
+    } catch { try { g.cancelScheduledValues(t); } catch {} }
+    // linear auf 0 statt exponentiellem Target: garantiert in AUSKLANG lautlos, auch für leise Stimmen.
+    try { g.linearRampToValueAtTime(0, t + AUSKLANG); } catch { g.setTargetAtTime(0, t, AUSKLANG / 6); }
+    const stopp = t + AUSKLANG;
+    try { x.ton.ende(stopp); } catch {}
+    x.trennen = stopp + AUSKLANG_REST;
+    // Sicherheitsnetz, falls takt()/ruhe() länger nicht mehr aufgerufen wird. Nach dem
+    // Ausblenden lautlos: erst trennen, wenn die Audio-Uhr den Stopp-Zeitpunkt erreicht hat,
+    // sonst bliebe ein hörbarer Rest. Eine stehende Uhr lässt den Knoten stumm am Bus; takt()
+    // räumt ihn auf, sobald die Uhr wieder läuft.
+    setTimeout(() => {
+      if (!ausklingend.has(x)) return;
+      if (x.ctx !== anschluss || x.ctx.currentTime >= x.trennen) {
+        ausklingend.delete(x);
+        trenne(x);
+      }
+    }, (AUSKLANG + AUSKLANG_REST) * 1000);
   }
 
   function neueStimme(ctx, ziel, w) {
@@ -276,22 +328,41 @@ export function erzeugeKlangwerk(camera) {
     laut.gain.value = 0;
     const aus = ctx.createStereoPanner ? ctx.createStereoPanner() : ctx.createGain();
     filter.connect(laut).connect(aus).connect(ziel);
-    return { filter, laut, aus, ton: stimme(ctx, w.art, filter), abstand: w.abstand, naht: 0 };
+    return {
+      filter, laut, aus, ton: stimme(ctx, w.art, filter), abstand: w.abstand, naht: 0,
+      ctx, ziel, getrennt: false, ausklingt: false, trennen: Infinity
+    };
   }
 
+  // Laufende Stimmen freigeben (Ausblenden + Stoppen + dynamisches Trennen). Die gerade
+  // angemeldeten Wünsche bleiben stehen: meldet die Schleife im nächsten Frame erneut, werden
+  // sie am aktuellen Bus neu aufgebaut (nach Resume/Entstummen), sonst verfallen sie ganz normal.
+  function stimmenFreigeben() {
+    const t = anschluss?.currentTime ?? 0;
+    raeumeAuf(t);
+    for (const x of stimmen.values()) verabschiede(x, t);
+    stimmen.clear();
+  }
+
+  // Vollständiger Ruhezustand (Editor-Overlays, Weltwechsel): Warteschlange und
+  // Simulationszustand zusätzlich verwerfen.
   function ruhe() {
-    for (const id of [...stimmen.keys()]) weg(id, anschluss.currentTime);
+    stimmenFreigeben();
     wunsch.clear();
     spieler.clear();
     ich.v = null;
   }
 
   function takt(dt, daempfung = 1) {
+    // Keine Anlage (Stumm oder suspendiert): keine neuen Stimmen bauen, laufende sauber
+    // beenden. Stimmen für Teile, die es weiterhin gibt, entstehen nach dem Entstummen/Resume
+    // neu am aktuellen Ausgangsbus (siehe x.getrennt/x.ziel-Prüfung weiter unten).
     const a = anlage();
-    if (!a) return ruhe();
+    if (!a) return stimmenFreigeben();
     const { ctx, ziel } = a;
     anschluss = ctx;
     const t = ctx.currentTime;
+    raeumeAuf(t);
     camera.updateMatrixWorld();
     const liste = [];
     for (const w of wunsch.values()) {
@@ -308,6 +379,13 @@ export function erzeugeKlangwerk(camera) {
     for (const w of liste.slice(0, HOECHSTENS)) {
       bleibt.add(w.id);
       let x = stimmen.get(w.id);
+      // Ausgeklingte, getrennte oder an einen alten/anderen Bus gebundene Stimmen nie weiterverwenden:
+      // sie werden freigegeben, die Wunsch-ID bekommt eine frische Stimme am aktuellen Ausgang.
+      if (x && (x.ausklingt || x.getrennt || x.ctx !== ctx || x.ziel !== ziel)) {
+        stimmen.delete(w.id);
+        verabschiede(x, t);
+        x = null;
+      }
       if (!x) stimmen.set(w.id, x = neueStimme(ctx, ziel, w));
       let doppler = 1;
       if (!w.eigen && dt > 0) {
@@ -327,7 +405,10 @@ export function erzeugeKlangwerk(camera) {
       x.aus.pan?.setTargetAtTime(Math.max(-1, Math.min(1, pan)), t, 0.07);
       x.ton.setze(w.s, MIT_DOPPLER.includes(w.art) ? w.h * doppler : w.h, t, w.mehr);
     }
-    for (const id of [...stimmen.keys()]) if (!bleibt.has(id)) weg(id, t);
+    for (const [id, x] of stimmen) if (!bleibt.has(id)) {
+      stimmen.delete(id);
+      verabschiede(x, t);
+    }
     for (const [wer, m] of spieler) if (--m.frisch < 0) spieler.delete(wer);
   }
 

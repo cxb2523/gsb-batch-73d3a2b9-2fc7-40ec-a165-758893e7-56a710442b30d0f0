@@ -95,10 +95,12 @@ export const REICHWEITE = { rakete: 55, duese: 30, motor: 20, propeller: 24, bra
 
 function werkstatt(ctx) {
   const laeuft = [];
+  let gestoppt = false;
+  const istParam = k => !!k && (typeof k.setTargetAtTime === "function" || (typeof AudioParam !== "undefined" && k instanceof AudioParam));
   const knoten = (art, werte = {}) => {
     const k = ctx[art]();
     for (const [name, w] of Object.entries(werte)) {
-      if (k[name] instanceof AudioParam) k[name].value = w;
+      if (istParam(k[name])) k[name].value = w;
       else k[name] = w;
     }
     return k;
@@ -113,7 +115,14 @@ function werkstatt(ctx) {
     knoten,
     osc: (type, frequency = 100) => an(knoten("createOscillator", { type, frequency })),
     rausch: art => an(knoten("createBufferSource", { buffer: rauschen(art), loop: true })),
-    ende: wann => laeuft.forEach(q => q.stop(wann))
+    // darf mehrfach aufgerufen werden: eine bereits gestoppte Quelle erneut zu stoppen wirft sonst
+    ende: wann => {
+      if (gestoppt) return;
+      gestoppt = true;
+      for (const q of laeuft) {
+        try { q.stop(wann); } catch {}
+      }
+    }
   };
 }
 

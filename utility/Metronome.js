@@ -47,6 +47,18 @@ class Metronome {
     }
 
     /**
+     * Cancels every repeat event scheduled on the Transport.
+     * Also resets the events' id list, so stale ids can never be
+     * cleared twice and the next scheduling starts from a clean state.
+     */
+    clearTransportEvents() {
+        this.eventsId.forEach(id => {
+            Tone.Transport.clear(id);
+        });
+        this.eventsId = [];
+    }
+
+    /**
      * Schedules rhythms from multipliers
      */
     scheduleTransport() {
@@ -61,17 +73,27 @@ class Metronome {
 
     /**
      * Sets metronome from signatures' array.
+     * This is also the entry point used after a galaxy is deleted:
+     * it cancels the old events, recomputes the shared signature and the
+     * per-galaxy multipliers from the remaining sequences and reschedules.
+     * When the Transport is running the new repeat events are aligned to
+     * the next tatum, so playback continues from the next beat of the
+     * surviving galaxies instead of stopping or firing deleted ones.
      */
     updateMetronome() {
-        // this.stop();
-
         // reset transport first
-        this.eventsId.forEach(id => {
-            Tone.Transport.clear(id);
-        });
+        this.clearTransportEvents();
 
         this.multiplier = []; // used to put all denominators at the same value
         this.signatures = this.getSignatures();
+
+        // no sequences left: nothing to schedule
+        if (this.signatures.length === 0) {
+            this.denLcm = 4;
+            this.updateBpm(this.bpm);
+            return;
+        }
+
         let den = [];
         let num = [];
         let mult = [];
@@ -99,10 +121,12 @@ class Metronome {
             mult.push(denLcm / x.den);
         });
         this.multiplier = mult;
-        // sets transport
+        // sets transport: the scaled bpm and the shared signature are
+        // applied before the repeat events are created, so every interval
+        // ("0:multiplier") resolves against the rebuilt polyrhythm.
         Tone.Transport.timeSignature = [measure, denLcm];
-        this.scheduleTransport();
         this.updateBpm(this.bpm);
+        this.scheduleTransport();
 
     }
 
@@ -113,6 +137,19 @@ class Metronome {
     updateBpm(n) {
         this.bpm = n;
         Tone.Transport.bpm.value = n * this.denLcm / 4; // scales bpm for different denominators
+    }
+
+    /**
+     * Keeps the transport running after a scheduling rebuild.
+     * When the transport has been restarted (or is still stopped) the
+     * repeat events start again from their first tick; this helper starts
+     * it only if it was playing and leaves the grid in a playing state,
+     * so the remaining galaxies continue on the next beat.
+     */
+    syncTransport() {
+        if (this.playing) {
+            Tone.Transport.start();
+        }
     }
 
     /**

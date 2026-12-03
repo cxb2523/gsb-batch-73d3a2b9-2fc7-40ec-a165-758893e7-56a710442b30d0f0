@@ -47,9 +47,25 @@ class DrumSequence {
     }
 
     /**
+     * Releases all the universes of this sequence,
+     * including every ball's sound module.
+     */
+    dispose() {
+        this.drumUniverseList.forEach(u => {
+            u.dispose();
+        });
+        this.drumUniverseList = [];
+        this.index = 0;
+    }
+
+    /**
      * Used for animating the sequence.
      */
     next() {
+        if (this.drumUniverseList.length === 0) {
+            return;
+        }
+
         this.index = ++this.index % this.drumUniverseList.length;
         if (this.index === 0) {
             this.play();
@@ -65,6 +81,11 @@ class DrumSequence {
      * @param index
      */
     changeIndex(index) {
+        if (this.drumUniverseList.length === 0) {
+            this.index = 0;
+            return;
+        }
+
         if (index >= 0) {
             this.index = index % this.drumUniverseList.length;
         } else {
@@ -90,8 +111,15 @@ class DrumSequence {
                 this.drumUniverseList.push(new DrumUniverse());
             }
         } else if (n > 0) {
-            // removing universes according to num
+            // removing universes according to num: release their audio
+            // nodes instead of leaving them connected to the master bus
+            this.drumUniverseList.slice(num).forEach(u => {
+                u.dispose();
+            });
             this.drumUniverseList.splice(num, n);
+            if (this.index >= this.drumUniverseList.length) {
+                this.index = 0;
+            }
         }
     }
 

@@ -171,9 +171,7 @@ class Controller {
 
         // New sequence click
         this.newSequenceMenuItem.onclick = () => {
-            this.grid.sequenceList.splice(this.sequenceIndex + 1, 0, new DrumSequence());
-            this.stateUpdater.updateStateList();
-            this.changeRow(this.sequenceIndex + 1);
+            this.addSequence();
         };
 
         // Play click
@@ -201,7 +199,18 @@ class Controller {
      */
     changeRow(index) {
         this.updatePlayingState();
-        this.sequenceIndex = Math.abs(index) % this.grid.sequenceList.length;
+
+        let length = this.grid.sequenceList.length;
+        if (length === 0) {
+            this.sequenceIndex = 0;
+            this.renderer.currentRow = 0;
+            this.rowCounter.innerHTML = "";
+            this.drumSequenceView.innerHTML = "";
+            this.deleteSequenceMenuItem.classList.add("hidden");
+            return;
+        }
+
+        this.sequenceIndex = ((index % length) + length) % length;
         let newSequence = this.grid.sequenceList[this.sequenceIndex];
         this.renderer.currentRow = this.sequenceIndex;
 
@@ -223,6 +232,7 @@ class Controller {
         // if there's only one row, sequence delete is disabled
         if (this.grid.sequenceList.length <= 1) {
             this.deleteSequenceMenuItem.classList.add("hidden");
+            this.deleteSequenceMenuItem.classList.remove("sandwich-menu-item-active");
         } else {
             this.deleteSequenceMenuItem.classList.remove("hidden");
         }
@@ -259,6 +269,76 @@ class Controller {
         });
 
         this.drumSequenceSignature.textContent = newSequence.timeDivision;
+    }
+
+    /**
+     * Adds a new galaxy after the current one and reschedules
+     * the metronome so its signature takes part in the polyrhythm.
+     */
+    addSequence() {
+        this.grid.sequenceList.splice(this.sequenceIndex + 1, 0, new DrumSequence());
+        this.stateUpdater.updateStateList();
+        this.metronome.updateMetronome();
+        this.changeRow(this.sequenceIndex + 1);
+    }
+
+    /**
+     * Deletes a galaxy and repairs the whole chain that depends on it:
+     * releases its sound modules, cancels and rebuilds the metronome
+     * scheduling, rebuilds the state list and keeps the current row,
+     * row counter, renderer row and index consistent.
+     *
+     * If the metronome was playing, it keeps playing and the surviving
+     * galaxies continue from their next beat.
+     *
+     * @param index index of the galaxy to delete
+     * @return {boolean} true if a galaxy was deleted
+     */
+    deleteSequence(index) {
+        if (index === undefined) {
+            index = this.sequenceIndex;
+        }
+
+        let sequenceList = this.grid.sequenceList;
+
+        // the last galaxy can't be deleted
+        if (sequenceList.length <= 1 || index < 0 || index >= sequenceList.length) {
+            return false;
+        }
+
+        let wasPlaying = this.metronome.playing;
+
+        // releasing audio first: the deleted galaxy can never sound again
+        this.grid.removeSequence(index);
+
+        // keep the same visible galaxy if it survived, otherwise clamp
+        let newIndex = this.sequenceIndex;
+        if (index < this.sequenceIndex) {
+            newIndex--;
+        }
+        if (newIndex > sequenceList.length - 1) {
+            newIndex = sequenceList.length - 1;
+        }
+        newIndex = Math.max(0, newIndex);
+
+        // recomputes the shared signature, the step multipliers of the
+        // remaining galaxies and re-creates the transport events
+        this.metronome.updateMetronome();
+
+        // rebuilds the state list (collision checkers and updates)
+        this.stateUpdater.updateStateList();
+
+        this.sequenceIndex = newIndex;
+        this.renderer.currentRow = newIndex;
+
+        if (wasPlaying) {
+            this.metronome.syncTransport();
+        }
+
+        this.changeRow(newIndex);
+        this.updatePlayingState();
+
+        return true;
     }
 
     /**
@@ -325,13 +405,20 @@ class Controller {
      * Updates sequencer's cursor of the current row.
      */
     updateCursor() {
-        let i = this.grid.sequenceList[this.sequenceIndex].index;
+        let sequence = this.grid.sequenceList[this.sequenceIndex];
+        if (!sequence) {
+            return;
+        }
+
+        let i = sequence.index;
         let universes = this.drumSequenceView.querySelectorAll(".drum-sequence-item");
         universes.forEach(u => {
             u.classList.remove("drum-sequence-item-active");
         });
         let currentUniverse = universes[i];
-        currentUniverse.classList.add("drum-sequence-item-active");
+        if (currentUniverse) {
+            currentUniverse.classList.add("drum-sequence-item-active");
+        }
     }
 
     /**
@@ -339,7 +426,10 @@ class Controller {
      */
     openSandwichMenu() {
         this.sandwichMenuOn = true;
-        this.metronome.stop();
+        // the menu itself doesn't stop playback: the alerts that need the
+        // clock stopped (bpm, signature, fx, load, ...) do it on their own.
+        // This is what lets "Delete Sequence" remove a galaxy while the
+        // metronome is running and let the survivors continue on the beat.
         this.updatePlayingState();
         this.innerContainer.classList.add("blurred");
         this.sandwichMenu.classList.add("sandwich-menu-active");
@@ -604,6 +694,9 @@ class Controller {
                             PhysicsConstants.g = physicsSettings.g;
                             PhysicsConstants.friction = physicsSettings.friction;
 
+                            this.metronome.stop();
+
+                            let oldGrid = this.grid;
                             this.grid = grid;
                             this.metronome.drumGrid = grid;
                             this.renderer.drumGrid = grid;
@@ -612,6 +705,9 @@ class Controller {
                             this.metronome.updateBpm(bpm);
                             this.metronome.updateMetronome();
                             this.galaxyName.textContent = name;
+
+                            // release the audio of the replaced model
+                            oldGrid.dispose();
 
                             this.changeRow(0);
                             this.closeAlert();
@@ -634,7 +730,8 @@ class Controller {
      */
     openDeleteSequenceAlert() {
         if (!this.alertOn) {
-            this.metronome.stop();
+            // do not stop the metronome here: a deletion during playback
+            // must keep the clock running and continue on the next beat
             this.alertOn = true;
             fetch('alerts/delete-sequence-alert.html')
                 .then(response => {
@@ -651,8 +748,7 @@ class Controller {
 
                     // confirm sequence delete
                     this.alertConfirmFunction = e => {
-                        this.grid.sequenceList.splice(this.sequenceIndex, 1);
-                        this.changeRow(0);
+                        this.deleteSequence(this.sequenceIndex);
                         this.closeAlert();
                     };
                     confirmButton.onclick = this.alertConfirmFunction.bind(this);

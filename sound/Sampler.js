@@ -31,11 +31,16 @@ class Sampler extends SoundModule {
     setSample(sample) {
         let defaultSample = "Kick 1.wav";
         this.sample = sample || defaultSample;
-        this.module.add("C3", "resources/samples/" + this.sample);
+        if (!this.disposed && this.module) {
+            this.module.add("C3", "resources/samples/" + this.sample);
+        }
     }
 
 
     triggerNote(note) {
+        if (this.disposed || !this.module) {
+            return;
+        }
 
         if (!this.sample) {
             return;
@@ -53,6 +58,8 @@ class Sampler extends SoundModule {
 
 
     setParameters(parameters) {
+        if (this.disposed) return;
+
         super.setParameters(parameters);
         this.setSample(parameters.sample);
         this.randomize = parameters.randomize;
@@ -62,6 +69,7 @@ class Sampler extends SoundModule {
     }
 
     update(distance, initDistance, angle) {
+        if (this.disposed || !this.pitchShifterNode) return;
         if (distance > initDistance) return;
         this.pitchShifterNode.wet.value = (this.dynamicPitchOn) ? 1 : 0;
 

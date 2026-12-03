@@ -16,6 +16,7 @@ class DrumUniverse {
         this.balls = balls || [];
         this.gCenter.targets = this.balls;
         this.playing = false;
+        this.disposed = false;
 
     }
 
@@ -24,6 +25,8 @@ class DrumUniverse {
      * deepCopy of the initial state.
      */
     play() {
+        if (this.disposed) return;
+
         this.playing = true;
         this.gCenter.play(this.gCenter.note); // first drum hit
         this.balls.filter(b => b.isStepTriggered) // step triggered hits
@@ -45,10 +48,33 @@ class DrumUniverse {
     }
 
     /**
+     * Releases every ball's sound module and marks the universe
+     * as disposed, so it can never emit a note again.
+     */
+    dispose() {
+        if (this.disposed) return;
+
+        this.disposed = true;
+        this.playing = false;
+
+        this.balls.forEach(b => {
+            b.dispose();
+        });
+        this.balls = [];
+
+        if (this.gCenter) {
+            this.gCenter.targets = [];
+            this.gCenter.dispose();
+        }
+    }
+
+    /**
      * Calls update function for every ball,
      * after play function has ran.
      */
     updateLiveState() {
+        if (this.disposed) return;
+
         if (this.playing) {
             let targets = this.balls.concat(this.gCenter);
             targets.forEach(e => {
@@ -62,6 +88,8 @@ class DrumUniverse {
      * after play function has ran.
      */
     updateSoundModule() {
+        if (this.disposed) return;
+
         if (this.playing) {
             let targets = this.balls;
             targets.forEach(e => {

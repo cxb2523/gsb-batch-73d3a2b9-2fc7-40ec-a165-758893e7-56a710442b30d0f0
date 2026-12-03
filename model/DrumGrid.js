@@ -24,10 +24,16 @@ class DrumGrid {
     }
 
     /**
-     * Removes a sequence.
+     * Removes a sequence, releasing all of its sound modules.
      * @param index
      */
     removeSequence(index) {
+        let sequence = this.sequenceList[index];
+        if (!sequence) {
+            return;
+        }
+
+        sequence.dispose();
         this.sequenceList.splice(index, 1);
     }
 
@@ -50,11 +56,27 @@ class DrumGrid {
     }
 
     /**
+     * Releases every sound module owned by the grid.
+     * Used when the whole grid is replaced (e.g. loading a galaxy).
+     */
+    dispose() {
+        this.sequenceList.forEach(s => {
+            s.dispose();
+        });
+        this.sequenceList = [];
+    }
+
+    /**
      * Calls next of a certain sequence.
      * @param index
      */
     next(index) {
-        this.sequenceList[index].next();
+        let sequence = this.sequenceList[index];
+        if (!sequence) {
+            return;
+        }
+
+        sequence.next();
     }
 
     /**

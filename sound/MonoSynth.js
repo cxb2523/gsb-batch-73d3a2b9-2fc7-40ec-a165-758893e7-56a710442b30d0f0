@@ -33,6 +33,8 @@ class MonoSynth extends SoundModule {
      * Updates Tone.js parameters.
      */
     updateSynthSettings() {
+        if (this.disposed || !this.module) return;
+
         this.module.envelope.attack = this.ampAttack;
         this.module.envelope.decay = this.ampRelease;
         this.module.filterEnvelope.attack = this.filterAttack;
@@ -43,10 +45,16 @@ class MonoSynth extends SoundModule {
     }
 
     triggerNote(note) {
+        if (this.disposed || !this.module) {
+            return;
+        }
+
         this.module.triggerAttackRelease(note, this.ampRelease);
     }
 
     setParameters(parameters) {
+        if (this.disposed) return;
+
         super.setParameters(parameters);
         this.ampAttack = parseFloat(parameters.ampAttack);
         this.ampRelease = parseFloat(parameters.ampRelease);
@@ -60,6 +68,7 @@ class MonoSynth extends SoundModule {
     }
 
     update(distance, initDistance, angle) {
+        if (this.disposed || !this.module) return;
         if (!this.dynamicFilterOn || distance > initDistance) {
             return;
         }

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>GDM delete-sequence smoke</title>
+</head>
+<body>
+<div id="app-container">
+    <div class="sandwich-menu">
+        <div id="save-galaxy" class="sandwich-menu-item">Save</div>
+        <div id="load-galaxy" class="sandwich-menu-item">Load</div>
+        <div id="new-sequence" class="sandwich-menu-item">New</div>
+        <div id="delete-sequence" class="sandwich-menu-item">Delete</div>
+        <div id="fx-settings" class="sandwich-menu-item">Fx</div>
+        <div id="motion-parameters-settings" class="sandwich-menu-item">Motion</div>
+    </div>
+    <div id="app-container-inner">
+        <div id="grid-view-container-top"><i class="nav-icon"></i></div>
+        <div id="grid-view-container-center">
+            <div class="row-counter"></div>
+            <div id="drum-sequence-container">
+                <div id="drum-sequence-universes-container"></div>
+                <div class="drum-sequence-signature">1/4</div>
+            </div>
+        </div>
+        <canvas id="gravity-canvas" class="hidden"></canvas>
+        <i class="nav-icon nav-icon-universe hidden"></i>
+        <i class="back-icon-universe hidden"></i>
+        <div id="grid-view-container-bottom">
+            <div id="galaxy-name-container"><span id="galaxy-name">New Universe</span></div>
+            <div class="bpm-container"><span class="bpm-value">120</span></div>
+            <i class="play-button"></i>
+            <i class="stop-button"></i>
+        </div>
+    </div>
+</div>
+<div id="alert-container"></div>
+<div id="external-container"></div>
+<div id="result">pending</div>
+
+<script src="../libraries/tone.js"></script>
+<script type="module" src="./browser-smoke.mjs"></script>
+</body>
+</html>

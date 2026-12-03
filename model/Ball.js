@@ -39,6 +39,7 @@ class Ball {
         this.isFree = false;
         this.isMuted = false;
         this.isStepTriggered = false;
+        this.disposed = false;
         this.note = "C3";
         this.soundModule = new Sampler("Perc 1.wav");
 
@@ -72,13 +73,24 @@ class Ball {
      */
     play(note) {
         // checks if the correct interface is used
-        if (!(this.soundModule instanceof SoundModule)) {
-            console.log("A proper sound module must be used.");
+        if (!this.soundModule || !(this.soundModule instanceof SoundModule)) {
             return;
         }
 
         if (!this.isMuted) {
             this.soundModule.triggerNote(note);
+        }
+    }
+
+    /**
+     * Releases the sound module owned by this ball.
+     * Used when the ball's whole galaxy is deleted.
+     */
+    dispose() {
+        this.disposed = true;
+        if (this.soundModule) {
+            this.soundModule.dispose();
+            this.soundModule = null;
         }
     }
 
@@ -91,6 +103,8 @@ class Ball {
     update() {
         let vScale = 7e-6;
         let friction = PhysicsConstants.friction;
+
+        if (this.disposed) return;
 
         if (!this.isFree) {
             this.vx -= this.vx * friction;
@@ -114,6 +128,8 @@ class Ball {
      * Updates ball's sound module.
      */
     updateSoundModule() {
+        if (this.disposed) return;
+
         if (this.soundModule) {
             let distance = MathTools.module([this.x, this.y]);
             let initDistance = MathTools.module([this.initX, this.initY]);

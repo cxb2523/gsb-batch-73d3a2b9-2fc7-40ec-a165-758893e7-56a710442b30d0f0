@@ -8,6 +8,7 @@ class SoundModule {
     constructor(module) {
         this.effects = [];
         this.gain = null;
+        this.disposed = false;
         this.gainNode = new Tone.Gain(1).toMaster();
         this.channelNode = new Tone.Channel(0, 0); // used for panning
         this.delaySend = 0;
@@ -39,7 +40,7 @@ class SoundModule {
      * @param gain
      */
     setGain(gain) {
-        if (this.module) {
+        if (this.module && !this.disposed) {
             this.gain = gain;
             this.gainNode.gain.value = gain;
         }
@@ -50,6 +51,8 @@ class SoundModule {
      * @param value
      */
     setPan(value) {
+        if (this.disposed) return;
+
         if (value < -1) value = -1;
         if (value > 1) value = 1;
 
@@ -61,6 +64,8 @@ class SoundModule {
      * @param value
      */
     setDelaySend(value) {
+        if (this.disposed) return;
+
         this.delaySend = value;
         this.delaySendGain.gain.value = value;
     }
@@ -70,6 +75,8 @@ class SoundModule {
      * @param value
      */
     setReverbSend(value) {
+        if (this.disposed) return;
+
         this.reverbSend = value;
         this.reverbSendGain.gain.value = value;
     }
@@ -126,6 +133,7 @@ class SoundModule {
      * Reflects the chaining from effects array.
      */
     updateEffectChain() {
+        if (this.disposed || !this.module) return;
 
         // disconnects all devices first
         this.module.disconnect();
@@ -165,6 +173,62 @@ class SoundModule {
     triggerNote(note) {
         return;
     };
+
+    /**
+     * Releases every audio node owned by this module.
+     * The module is disconnected from the master output and from the
+     * shared FX bus before its nodes are disposed, so no further note
+     * can reach the audio graph.
+     */
+    dispose() {
+        if (this.disposed) return;
+
+        this.disposed = true;
+
+        // disconnect from the shared FX bus first: the sends must never
+        // keep feeding delay/reverb after the module is gone
+        if (this.delaySendGain) {
+            this.delaySendGain.disconnect();
+        }
+        if (this.reverbSendGain) {
+            this.reverbSendGain.disconnect();
+        }
+
+        // disconnect the whole chain from Tone.Master
+        if (this.gainNode) {
+            this.gainNode.disconnect();
+            this.gainNode.dispose();
+        }
+
+        if (this.channelNode) {
+            this.channelNode.disconnect();
+            this.channelNode.dispose();
+        }
+
+        this.effects.forEach(fx => {
+            try {
+                fx.disconnect();
+            } catch (e) {
+                // already disconnected
+            }
+            fx.dispose();
+        });
+        this.effects = [];
+
+        if (this.module) {
+            this.module.disconnect();
+            this.module.dispose();
+        }
+
+        if (this.delaySendGain) this.delaySendGain.dispose();
+        if (this.reverbSendGain) this.reverbSendGain.dispose();
+
+        this.module = null;
+        this.gainNode = null;
+        this.channelNode = null;
+        this.delaySendGain = null;
+        this.reverbSendGain = null;
+    }
 
     /**
      * Save a copy of the object to be jsonfied.

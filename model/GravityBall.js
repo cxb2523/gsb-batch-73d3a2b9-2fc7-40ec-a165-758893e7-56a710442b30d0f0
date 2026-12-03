@@ -24,6 +24,9 @@ class GravityBall extends Ball {
     attract() {
         this.targets.forEach(el => {
             // gravitational forces
+            if (el.disposed) {
+                return;
+            }
             let d2 = Math.pow(el.x - this.x, 2) + Math.pow(el.y - this.y, 2);
             d2 /= PhysicsConstants.g; // G Constant
             let phi = Math.atan2(this.y - el.y, this.x - el.x);
@@ -41,6 +44,7 @@ class GravityBall extends Ball {
      * Overloading update.
      */
     update() {
+        if (this.disposed) return;
         super.update();
         this.attract();
     }

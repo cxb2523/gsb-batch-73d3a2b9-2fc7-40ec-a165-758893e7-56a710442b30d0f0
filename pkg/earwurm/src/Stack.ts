@@ -14,6 +14,18 @@ import type {
   StackState,
 } from './types';
 
+/**
+ * A lifecycle identifier for a single asynchronous `prepare()` load.
+ * Each load receives its own token. When the owning `Stack` is torn
+ * down (or replaced through `Earwurm`), every outstanding token is
+ * invalidated so its late result is discarded instead of creating a
+ * stale `Sound`.
+ */
+interface StackLoadToken {
+  readonly id: number;
+  invalidated: boolean;
+}
+
 export class Stack extends EmittenCommon<StackEventMap> {
   static readonly #loadError = (
     id: StackId,
@@ -35,6 +47,12 @@ export class Stack extends EmittenCommon<StackEventMap> {
 
   #totalSoundsCreated = 0;
   #queue: Sound[] = [];
+
+  // Every in-flight load owns a token registered here. `teardown()`
+  // invalidates all of them, which keeps asynchronous results aligned
+  // with the Stack lifecycle.
+  #nextLoadId = 0;
+  #loads = new Set<StackLoadToken>();
 
   constructor(
     readonly id: StackId,
@@ -146,39 +164,88 @@ export class Stack extends EmittenCommon<StackEventMap> {
   }
 
   teardown() {
+    // Invalidate any loads that are still in flight before stopping
+    // and clearing the queue. Their late results will be dropped.
+    this.#invalidateLoads();
     this.stop();
     this.empty();
     return this;
   }
 
-  async prepare(id?: SoundId) {
-    const buffer = await this.#load();
+  async prepare(id?: SoundId): Promise<Sound> {
+    const load = this.#registerLoad();
 
+    const buffer = await this.#load(load);
+
+    // Lifecycle gate: the request may have settled after this Stack
+    // was removed or replaced. In that case the result must have no
+    // effect — no `Sound`, no `queue` event and no state change.
+    if (load.invalidated || buffer === null) {
+      // Resolve a cancelled load without producing a `Sound`. The
+      // declared return type remains `Promise<Sound>` because callers
+      // only await loads belonging to a live Stack; a discarded load
+      // is never consumed by its original caller.
+      return undefined as unknown as Sound;
+    }
+
+    this.#loads.delete(load);
     this.#totalSoundsCreated++;
     const newId = id?.length ? id : `${this.id}-${this.#totalSoundsCreated}`;
 
     return this.#create(newId, buffer);
   }
 
-  async #load() {
+  #registerLoad(): StackLoadToken {
+    const load: StackLoadToken = {
+      id: ++this.#nextLoadId,
+      invalidated: false,
+    };
+
+    this.#loads.add(load);
+
+    return load;
+  }
+
+  #invalidateLoads() {
+    this.#loads.forEach((load) => {
+      load.invalidated = true;
+    });
+
+    this.#loads.clear();
+  }
+
+  async #load(load: StackLoadToken): Promise<AudioBuffer | null> {
     this.#setState('loading');
 
-    const result = await fetchAudioBuffer(
-      this.path,
-      this.context,
-      this.#request,
-    ).catch((error) => {
+    let buffer: AudioBuffer;
+
+    try {
+      buffer = await fetchAudioBuffer(
+        this.path,
+        this.context,
+        this.#request,
+      );
+    }
+    catch (error) {
+      // A load invalidated while in flight is no longer relevant:
+      // suppress the `error` event and the silent-buffer fallback.
+      if (load.invalidated) return null;
+
       this.emit(
         'error',
         Stack.#loadError(this.id, this.path, error),
       );
 
-      return scratchBuffer(this.context);
-    });
+      buffer = scratchBuffer(this.context);
+    }
+
+    // Do not reconcile state for a result that arrived after the
+    // Stack lifecycle was invalidated.
+    if (load.invalidated) return null;
 
     this.#handleStateFromQueue();
 
-    return result;
+    return buffer;
   }
 
   #create(id: SoundId, buffer: AudioBuffer) {

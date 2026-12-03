@@ -1,0 +1,13 @@
+{
+  "name": "wabps-acceptance-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "WABPS microphone spectrogram lifecycle acceptance tests (A1-A6)",
+  "scripts": {
+    "test": "node acceptance.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.0"
+  }
+}

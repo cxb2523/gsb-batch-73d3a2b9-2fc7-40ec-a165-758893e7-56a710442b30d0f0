@@ -2,245 +2,1007 @@
 <html style="width: 100%; height: 100%">
   <head>
     <meta charset="utf-8">
-    <title>wabps</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="data:,">
+    <title>wabps — 麦克风频谱瀑布图</title>
+    <style>
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+        font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+
+      /* 上下两幅对比图：上 = 四级级联带通滤波器组，下 = Web Audio Analyser */
+      #output, #wa_output {
+        width: 100%;
+        height: 50%;
+        background: #000;
+        display: block;
+      }
+
+      .toolbar {
+        position: absolute;
+        left: 8px;
+        top: 8px;
+        z-index: 20;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        max-width: calc(100vw - 16px);
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(0, 0, 0, 0.62);
+        color: #e8e8e8;
+        font-size: 12px;
+        line-height: 1.4;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+        user-select: none;
+      }
+
+      .toolbar button {
+        font: inherit;
+        font-weight: 600;
+        padding: 4px 12px;
+        border-radius: 6px;
+        border: 1px solid #7cc4ff;
+        background: #1c6dd0;
+        color: #fff;
+        cursor: pointer;
+      }
+
+      .toolbar button#stop_btn {
+        background: #a33;
+        border-color: #ff9a9a;
+      }
+
+      .toolbar button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
+      .toolbar select {
+        font: inherit;
+        padding: 2px 4px;
+        border-radius: 4px;
+        background: #111;
+        color: #eee;
+        border: 1px solid #555;
+      }
+
+      .toolbar label {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        white-space: nowrap;
+      }
+
+      #status {
+        padding-left: 4px;
+        color: #9fe8ff;
+        min-width: 11em;
+      }
+
+      #status[data-state="idle"] { color: #bdbdbd; }
+      #status[data-state="starting"] { color: #ffe08a; }
+      #status[data-state="paused"] { color: #ffd479; }
+      #status[data-state="running"] { color: #9ff0c0; }
+
+      #error_banner {
+        position: absolute;
+        left: 8px;
+        top: 52px;
+        z-index: 30;
+        max-width: calc(100vw - 16px);
+        padding: 8px 12px;
+        border-radius: 8px;
+        background: #5a1414;
+        border: 1px solid #ff6b6b;
+        color: #ffd9d9;
+        font-size: 13px;
+        line-height: 1.5;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6);
+      }
+
+      #error_banner[hidden] { display: none; }
+    </style>
   </head>
 
-  <body style="margin: 0; width: 100%; height: 100%; overflow: hidden">
-    <canvas id="output" width="1024" height="600" style="width: 100%; height: 50%; background: black; display: block"></canvas>
-    <canvas id="wa_output" width="1024" height="600" style="width: 100%; height: 50%; background: black"></canvas>
-    <button id="start_btn" style="position: absolute; left:0; top: 0;">Start</button>
+  <body>
+    <canvas id="output" width="512" height="100"
+            style="width: 100%; height: 50%; background: black; display: block"
+            aria-label="带通滤波器组对数频谱瀑布图"></canvas>
+    <canvas id="wa_output" width="512" height="100"
+            style="width: 100%; height: 50%; background: black"
+            aria-label="Web Audio Analyser 对数频谱瀑布对比图"></canvas>
 
-    <script type="text/javascript">
-    window.onload = async function () {
-      const getFrequency = (n, base_frequency, i, octaves) => {
-        return base_frequency * Math.pow(2, i / (n / octaves))
-      }
+    <div class="toolbar" role="group" aria-label="采集生命周期控制">
+      <button id="start_btn" type="button">Start 开始</button>
+      <button id="stop_btn" type="button" disabled>Stop 停止</button>
 
-      const canvas = document.getElementById("output")
-      const canvas_ctx = canvas.getContext('2d')
+      <label>分析窗口
+        <select id="window_size" aria-label="分析窗口尺寸 analysisWindowSize">
+          <option value="1024">1024</option>
+          <option value="2048">2048</option>
+          <option value="4096" selected>4096</option>
+          <option value="8192">8192</option>
+        </select>
+      </label>
 
-      const tmp_canvas = document.getElementById("output")
-      const tmp_canvas_ctx = tmp_canvas.getContext('2d')
+      <label>频段 / 画布高
+        <select id="band_count" aria-label="频段数量与画布高度">
+          <option value="64">64</option>
+          <option value="100" selected>100</option>
+          <option value="128">128</option>
+          <option value="200">200</option>
+        </select>
+      </label>
 
-      const wa_canvas = document.getElementById("wa_output")
-      const wa_canvas_ctx = wa_canvas.getContext("2d")
+      <span id="status" role="status" aria-live="polite" data-state="idle">未启动 · Idle</span>
+    </div>
 
-      const tmp_wa_canvas = document.getElementById("wa_output")
-      const tmp_wa_canvas_ctx = wa_canvas.getContext("2d")
+    <div id="error_banner" role="alert" hidden></div>
 
-      // create audio context
-      const audio_context = new window.AudioContext({
-        sampleRate: 44100 / 2
-      })
+    <script>
+    (function () {
+      'use strict';
 
-      // = analysis parameters
-      // web audio bandpass filter bank
-      const minimum_frequency = 16.34
-      const maximum_frequency = audio_context.sampleRate / 2 // linear
-      const octaves = 10 // logarithmic
-      const frequency_step = 30 // linear
-      const analysis_window_size = 8192 / 2
-      const magnitude_factor = 128
+      // ============================================================
+      // 既有算法与默认参数（保持上下两幅对比图 + 对数频率映射）
+      // ============================================================
+      const CHART_WIDTH = 512;          // 两张瀑布图的 backing store 宽度（与原实现一致）
+      const SCROLL_STEP = 1;            // 每列滚动像素
 
-      // web audio analyzer node
-      const fft_size = analysis_window_size // NOTE : should be power of two for web audio analyzer (bp filter bank don't have that limitation)
-      const wa_magnitude_factor = 1
-      const wa_speed = 1
-      const wa_canvas_height = 100
-      // =
-
-      const speed = 1
-
-      canvas.width = 512
-      canvas.height = 100 // linear : Math.round((maximum_frequency - minimum_frequency) / frequency_step)
-
-      tmp_canvas.width = canvas.width
-      tmp_canvas.height = canvas.height
-
-      wa_canvas.width = canvas.width
-      wa_canvas.height = wa_canvas_height
-
-      tmp_wa_canvas.width = canvas.width
-      tmp_wa_canvas.height = wa_canvas_height
-
-      // = Web audio analyzer
-      const analyzer = audio_context.createAnalyser()
-      analyzer.fftSize = fft_size
-      analyzer.smoothingTimeConstant = 0
-
-      const analysis_data = new Uint8Array(analyzer.frequencyBinCount)
-      const draw = () => {
-        //requestAnimationFrame(draw)
-
-        analyzer.getByteFrequencyData(analysis_data)
-
-        tmp_wa_canvas_ctx.drawImage(tmp_wa_canvas, 0, 0, tmp_wa_canvas.width, tmp_wa_canvas.height)
-
-        for (let i = 0; i < wa_canvas.height; i += 1) {
-          const freq = getFrequency(wa_canvas.height, minimum_frequency, wa_canvas.height - i, octaves)
-
-          const bin_index = Math.round(freq * fft_size / audio_context.sampleRate)
-
-          const color = Math.round(analysis_data[bin_index] * wa_magnitude_factor)
-
-          wa_canvas_ctx.fillStyle = 'rgba(' + color + ',' + color + ',' + color + ',' + 1 + ')'
-          wa_canvas_ctx.fillRect(wa_canvas.width - 1 - wa_speed, i, wa_speed, wa_speed)
-        }
-
-        wa_canvas_ctx.translate(-wa_speed, 0)
-
-        wa_canvas_ctx.drawImage(tmp_wa_canvas, 0, 0, wa_canvas.width, wa_canvas.height, 0, 0, wa_canvas.width, wa_canvas.height)
-
-        wa_canvas_ctx.setTransform(1, 0, 0, 1, 0, 0)
-      }
-      // =
-
-      // compute blackman looktup table (avoid abrupt start & end, probably help improving quality; this is the same window used on Web Audio analyzer node for smoothingTimeConstant except Web Audio analyzer node apply it between buffers)
-      const a0 = 0.426591
-      const a1 = 0.496561
-      const a2 = 0.076849
-      const L = (analysis_window_size - 1)
-      const blackman_arr = new Float32Array(analysis_window_size)
-      for (let j = 0; j < analysis_window_size; j += 1) {
-        blackman_arr[j] = a0
-        blackman_arr[j] -= a1 * Math.cos((1.0 * 2.0 * Math.PI * j) / L)
-        blackman_arr[j] += a2 * Math.cos((2.0 * 2.0 * Math.PI * j) / L)
-        blackman_arr[j] -= 0.006879
-      }
-
-      audio_context.audioWorklet.addModule('capture-node.js').then(() => {
-        const capture_worklet_node = new AudioWorkletNode(audio_context, 'capture-node')
-
-        const audio_buffer = audio_context.createBuffer(1, analysis_window_size, audio_context.sampleRate)
-
-        let processing_duration = 0
-        let event_duration = 0
-        
-        let last_event_time = performance.now()
-        capture_worklet_node.port.onmessage = (event) => {
-          const data = new Float32Array(event.data)
-
-          //audio_buffer.copyToChannel(data, 0)
-          const buffer_chn_data = audio_buffer.getChannelData(0)
-          for (let i = 0; i < buffer_chn_data.length; i += 1) {
-            buffer_chn_data[i] = data[i] * blackman_arr[i]
-          }
-
-          let last_processing_time = performance.now()
-
-          tmp_canvas_ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height)
-
-          // do bandpass filter-bank analysis from worklet mic chunk data
-          for (let i = 0; i < canvas.height; i += 1) {
-            const offline_audio_ctx = new OfflineAudioContext(1, analysis_window_size, audio_context.sampleRate)
-
-            // create a bandpass filter
-            const bp_filter = offline_audio_ctx.createBiquadFilter()
-            bp_filter.type = 'bandpass'
-            bp_filter.connect(offline_audio_ctx.destination)
-
-            // create a second bandpass filter (24db rolloff)
-            const bp_filter2 = offline_audio_ctx.createBiquadFilter()
-            bp_filter2.type = 'bandpass'
-            bp_filter2.connect(bp_filter)
-
-            // create a second bandpass filter (48db rolloff)
-            const bp_filter3 = offline_audio_ctx.createBiquadFilter()
-            bp_filter3.type = 'bandpass'
-            bp_filter3.connect(bp_filter2)
-
-            // create a second bandpass filter (96db rolloff)
-            const bp_filter4 = offline_audio_ctx.createBiquadFilter()
-            bp_filter4.type = 'bandpass'
-            bp_filter4.connect(bp_filter3)
-
-            // run analysis for a single band
-            const from = getFrequency(canvas.height, minimum_frequency, canvas.height - i, octaves)
-            const to = getFrequency(canvas.height, minimum_frequency, canvas.height - i + 1, octaves) // linear : current_frequency + frequency_step
-            const geometric_mean = Math.sqrt(from * to)
-
-            // limit analysis up to nyquist
-            if (geometric_mean >= audio_context.sampleRate / 2) {
-              continue
-            }
-
-            bp_filter.frequency.value = geometric_mean
-            bp_filter.Q.value = geometric_mean / (to - from)
-
-            bp_filter2.frequency.value = geometric_mean
-            bp_filter2.Q.value = geometric_mean / (to - from)
-            
-            bp_filter3.frequency.value = geometric_mean
-            bp_filter3.Q.value = geometric_mean / (to - from)
-
-            bp_filter4.frequency.value = geometric_mean
-            bp_filter4.Q.value = geometric_mean / (to - from)
-
-            const source_node = offline_audio_ctx.createBufferSource()
-            source_node.buffer = audio_buffer
-
-            source_node.connect(bp_filter) // replace it with bp_filter4 (96db) bp_filter3 (48db) bp_filter2 (24db) bp_filter (12db)
-            source_node.start(0)
-
-            // start frequency band analysis & rendering
-            offline_audio_ctx.startRendering().then((rendered_buffer) => {
-              const pcmf32_buffer = rendered_buffer.getChannelData(0)
-
-              // draw frequency band
-              let mean_amplitude = 0
-              for (let j = 0; j < pcmf32_buffer.length; j += 1) {
-                mean_amplitude += Math.abs(pcmf32_buffer[j])
-              }
-              mean_amplitude /= pcmf32_buffer.length
-
-              const color = Math.round(mean_amplitude * 255 * magnitude_factor);
-
-              canvas_ctx.fillStyle = 'rgba(' + color + ',' + color + ',' + color + ',' + 1 + ')'
-              canvas_ctx.fillRect(canvas.width - 1 - speed, i, speed, speed);
-            })
-          }
-
-          canvas_ctx.translate(-speed, 0)
-
-          canvas_ctx.drawImage(tmp_canvas, 0, 0, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height)
-
-          canvas_ctx.setTransform(1, 0, 0, 1, 0, 0)
-
-          processing_duration = performance.now() - last_processing_time
-          event_duration = performance.now() - last_event_time
-
-          console.log("processing duration", processing_duration)
-          last_processing_time = performance.now()
-
-          console.log("event duration", event_duration)
-          last_event_time = performance.now()
-
-          draw()
-        };
-
-        const analysis_window_size_param = capture_worklet_node.parameters.get("analysisWindowSize")
-        analysis_window_size_param.setValueAtTime(analysis_window_size, audio_context.currentTime)
-
-        // microphone input
-        navigator.mediaDevices.getUserMedia({ audio: true, video: false })
-        .then((media_stream) => {
-          const input = audio_context.createMediaStreamSource(media_stream)
-
-          input.connect(capture_worklet_node)
-
-          input.connect(analyzer)
-
-          capture_worklet_node.connect(audio_context.destination)
-
-          //draw();
-        })
-        .catch((err) => { console.log(err.name + ": " + err.message) })
+      const DEFAULTS = Object.freeze({
+        minimumFrequency: 16.34,        // 对数映射下限
+        octaves: 10,                    // 对数跨度（10 个八度）
+        windowSize: 4096,               // 原 analysis_window_size = 8192 / 2
+        bandCount: 100,                 // 原 canvas.height / wa_canvas_height = 100
+        sampleRate: 44100 / 2,          // 22050 Hz
+        magnitudeFactor: 128,           // 带通图幅度增益（与原实现一致）
+        waMagnitudeFactor: 1,           // Analyser 图增益（与原实现一致）
       });
 
-      document.getElementById('start_btn').addEventListener('click', async () => {
-        await audio_context.resume()
-      })
-    }
+      // 对数频率映射：f(i) = base * 2^(i / (n / octaves))
+      // n = 频段数（= 画布高度），i 为行索引。
+      const getFrequency = (n, baseFrequency, i, octaves) =>
+        baseFrequency * Math.pow(2, i / (n / octaves));
+
+      const clampByte = (value) => {
+        if (!Number.isFinite(value)) return 0;
+        return value < 0 ? 0 : value > 255 ? 255 : Math.round(value);
+      };
+
+      // Blackman 窗查表（系数与原实现逐字一致），长度必须等于当前分析窗口。
+      function buildBlackmanTable(size) {
+        const a0 = 0.426591;
+        const a1 = 0.496561;
+        const a2 = 0.076849;
+        const L = size - 1;
+        const table = new Float32Array(size);
+        for (let j = 0; j < size; j += 1) {
+          let value = a0;
+          value -= a1 * Math.cos((1.0 * 2.0 * Math.PI * j) / L);
+          value += a2 * Math.cos((2.0 * 2.0 * Math.PI * j) / L);
+          value -= 0.006879;
+          table[j] = value;
+        }
+        return table;
+      }
+
+      function describeError(error) {
+        const name = (error && error.name) || 'Error';
+        const message = (error && error.message) ? String(error.message) : String(error);
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          return '麦克风授权被拒绝或被浏览器策略阻止（' + name +
+            '）。请在地址栏的权限图标中允许麦克风，然后重新点击 Start。已回到未启动状态。';
+        }
+        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          return '未检测到可用的麦克风设备（' + name + '）。请连接麦克风后重试。';
+        }
+        if (name === 'NotReadableError' || name === 'TrackStartError') {
+          return '麦克风被其他应用占用或无法读取（' + name + '）。请关闭占用程序后重试。';
+        }
+        if (name === 'NotSupportedError') {
+          return '当前浏览器或音频配置不支持该分析参数（' + message + '）。';
+        }
+        return '启动失败：' + name + ': ' + message + '。已回到未启动状态，请重试。';
+      }
+
+      // 兼容多种 worklet 消息形态：
+      //  - 本实现的 { samples: ArrayBuffer } 传输块
+      //  - 原始版本直接 postMessage(SharedArrayBuffer / ArrayBuffer)
+      //  - 测试可能直接投递 Float32Array
+      function coerceChunkSamples(data, size) {
+        let view = null;
+        if (data instanceof Float32Array) {
+          view = data;
+        } else if (typeof ArrayBuffer !== 'undefined' && data instanceof ArrayBuffer) {
+          view = new Float32Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          view = new Float32Array(data.buffer, data.byteOffset, data.length);
+        } else if (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer) {
+          view = new Float32Array(data);
+        } else if (data && data.samples != null) {
+          return coerceChunkSamples(data.samples, size);
+        }
+
+        const output = new Float32Array(size);
+        if (view) {
+          const count = Math.min(size, view.length);
+          for (let i = 0; i < count; i += 1) output[i] = view[i];
+        }
+        return output;
+      }
+
+      // ============================================================
+      // DOM
+      // ============================================================
+      const topCanvas = document.getElementById('output');
+      const topCtx = topCanvas.getContext('2d');
+      const waCanvas = document.getElementById('wa_output');
+      const waCtx = waCanvas.getContext('2d');
+
+      const startBtn = document.getElementById('start_btn');
+      const stopBtn = document.getElementById('stop_btn');
+      const windowSelect = document.getElementById('window_size');
+      const bandSelect = document.getElementById('band_count');
+      const statusEl = document.getElementById('status');
+      const errorBanner = document.getElementById('error_banner');
+
+      const STATE = Object.freeze({
+        IDLE: 'idle',           // 未启动 / 已停止（可重新 Start）
+        STARTING: 'starting',   // 正在申请麦克风、建立链路
+        RUNNING: 'running',    // 采集中
+        PAUSED: 'paused',      // 暂停：不接收新样本，两幅图冻结
+      });
+
+      // 一次 Start -> Stop 之间的完整采集会话。
+      // 每次启动都新建 RunSession（新 sessionId），所有异步渲染票据都携带
+      // sessionId + columnSeq，过期回调一律丢弃。
+      class RunSession {
+        constructor(id, config, blackmanTable) {
+          this.id = id;
+          this.cfg = config;
+          this.blackman = blackmanTable;
+
+          let checksum = 0;
+          for (let i = 0; i < blackmanTable.length; i += 1) {
+            checksum += blackmanTable[i] * (i + 1);
+          }
+          this.blackmanChecksum = checksum;
+
+          this.stream = null;
+          this.nodes = null;                 // { source, worklet, analyzer }
+          this.freqData = null;
+          this.workletWindowSize = null;    // 主线程设置的 analysisWindowSize AudioParam 值
+          this.workletReportedWindowSize = null; // worklet 每个块回报的实际窗口长度
+          this.lastColumnBufferLength = 0;
+
+          this.paused = false;
+          this.aborted = false;
+          this.tornDown = false;
+
+          this.columnSeq = 0;                // 本会话列序号（从 1 开始，单调递增）
+          this.nextCommitSeq = 1;            // 有序提交闸门
+          this.columns = new Map();          // seq -> 列聚合状态
+
+          this.jobs = new Set();             // 在途 OfflineAudioContext 渲染任务
+          this.pendingJobs = 0;
+          this.droppedJobs = 0;
+          this.droppedColumns = 0;
+
+          this.committedTop = 0;             // 顶部带通图已提交列数
+          this.committedBottom = 0;          // 底部 Analyser 图已提交列数
+        }
+      }
+
+      class SpectrumApp {
+        constructor() {
+          this.state = STATE.IDLE;
+          this.audioContext = null;
+          this.workletModulePromise = null;
+          this.run = null;                   // 当前会话（STARTING/RUNNING/PAUSED）
+          this.lastRun = null;               // 最近一次结束的会话（供测试取丢弃计数）
+          this.startGeneration = 0;         // Stop 可使进行中的 start() 作废
+          this.sessionSeq = 0;
+
+          this.totalDroppedJobs = 0;
+          this.totalCommittedTop = 0;
+          this.totalCommittedBottom = 0;
+
+          startBtn.addEventListener('click', () => { this.onPrimaryClick(); });
+          stopBtn.addEventListener('click', () => { this.stop(); });
+
+          // 参数控件随时可改；只在下次 Start 时按当前值一致重建。
+          windowSelect.addEventListener('change', () => this.emitState());
+          bandSelect.addEventListener('change', () => this.emitState());
+
+          this.paintBlankCanvases(DEFAULTS.bandCount);
+          this.updateUI();
+          this.installTestApi();
+        }
+
+        // ---------------- 配置与画布重建 ----------------
+        readConfig() {
+          const windowSize = Number(windowSelect.value) || DEFAULTS.windowSize;
+          const bandCount = Number(bandSelect.value) || DEFAULTS.bandCount;
+          return {
+            ...DEFAULTS,
+            windowSize,
+            bandCount,
+            fftSize: windowSize, // AnalyserNode.fftSize 与分析窗口同源（选项均为 2 的幂）
+          };
+        }
+
+        paintBlankCanvases(height) {
+          for (const [canvas, ctx] of [[topCanvas, topCtx], [waCanvas, waCtx]]) {
+            canvas.width = CHART_WIDTH;
+            canvas.height = height; // 赋值会清空位图并重置上下文状态
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
+        }
+
+        // 启动时按当前参数一致重建：画布高度（频段数）、Blackman 表长度、
+        // AudioBuffer 长度、worklet analysisWindowSize、Analyser fftSize 全部同源。
+        rebuildForConfig(cfg) {
+          this.paintBlankCanvases(cfg.bandCount);
+        }
+
+        clearCanvases() {
+          topCtx.setTransform(1, 0, 0, 1, 0, 0);
+          topCtx.fillStyle = '#000000';
+          topCtx.fillRect(0, 0, topCanvas.width, topCanvas.height);
+
+          waCtx.setTransform(1, 0, 0, 1, 0, 0);
+          waCtx.fillStyle = '#000000';
+          waCtx.fillRect(0, 0, waCanvas.width, waCanvas.height);
+        }
+
+        // 与渲染循环使用同一公式的频段计划，保证“频段数量 = 画布高度 = 滤波器数”。
+        buildBandPlan(cfg) {
+          const n = cfg.bandCount;
+          const sampleRate = this.audioContext ? this.audioContext.sampleRate : cfg.sampleRate;
+          const plan = new Array(n);
+          for (let i = 0; i < n; i += 1) {
+            const from = getFrequency(n, cfg.minimumFrequency, n - i, cfg.octaves);
+            const to = getFrequency(n, cfg.minimumFrequency, n - i + 1, cfg.octaves);
+            const center = Math.sqrt(from * to);
+            const bandwidth = to - from;
+            plan[i] = {
+              row: i,
+              from,
+              to,
+              center,
+              q: bandwidth > 0 ? center / bandwidth : 1,
+              skipped: center >= sampleRate / 2, // 超过 Nyquist 的行保持黑色（同原实现 continue）
+            };
+          }
+          return plan;
+        }
+
+        // ---------------- UI / 状态 ----------------
+        updateUI() {
+          const state = this.state;
+          startBtn.disabled = state === STATE.STARTING;
+          stopBtn.disabled = state === STATE.IDLE;
+
+          if (state === STATE.IDLE) startBtn.textContent = 'Start 开始';
+          else if (state === STATE.STARTING) startBtn.textContent = 'Starting… 启动中';
+          else if (state === STATE.RUNNING) startBtn.textContent = 'Pause 暂停';
+          else if (state === STATE.PAUSED) startBtn.textContent = 'Resume 继续';
+
+          statusEl.dataset.state = state;
+        }
+
+        setStatus(text) {
+          statusEl.textContent = text;
+        }
+
+        showError(message) {
+          errorBanner.textContent = message;
+          errorBanner.hidden = false;
+        }
+
+        clearError() {
+          errorBanner.textContent = '';
+          errorBanner.hidden = true;
+        }
+
+        setState(state, statusText) {
+          this.state = state;
+          this.updateUI();
+          if (statusText) this.setStatus(statusText);
+          this.emitState();
+        }
+
+        emitState() {
+          try {
+            window.dispatchEvent(new CustomEvent('wabps:state', { detail: this.getStats() }));
+          } catch (_) { /* CustomEvent 不可用时忽略 */ }
+        }
+
+        // ---------------- 主按钮：Start / Pause / Resume 三态 ----------------
+        async onPrimaryClick() {
+          if (this.state === STATE.RUNNING) return this.pause();
+          if (this.state === STATE.PAUSED) return this.resume();
+          if (this.state === STATE.STARTING) return;
+          return this.start();
+        }
+
+        // ---------------- 启动（首次 / 停止后重新开始） ----------------
+        async start() {
+          if (this.state === STATE.STARTING ||
+              this.state === STATE.RUNNING ||
+              this.state === STATE.PAUSED) {
+            return;
+          }
+
+          this.clearError();
+          const generation = ++this.startGeneration;
+          const cfg = this.readConfig();
+
+          this.sessionSeq += 1;
+          const run = new RunSession(this.sessionSeq, cfg, buildBlackmanTable(cfg.windowSize));
+          this.run = run;
+          this.lastRun = null;
+          this.setState(STATE.STARTING, '正在申请麦克风并建立 worklet 链路…');
+
+          try {
+            if (!this.audioContext) {
+              const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+              if (!AudioContextCtor) {
+                throw new Error('当前浏览器不支持 Web Audio AudioContext');
+              }
+              // 采样率沿用原实现 44100/2 = 22050
+              this.audioContext = new AudioContextCtor({ sampleRate: cfg.sampleRate });
+            }
+            if (this.audioContext.state !== 'running') {
+              // 在点击手势内 resume，满足自动播放策略
+              await this.audioContext.resume();
+            }
+            if (generation !== this.startGeneration) return; // 启动期间被 Stop 取消
+
+            await this.ensureWorkletModule();
+            if (generation !== this.startGeneration) return;
+
+            // 关键一致性点：启动这一刻按当前控件参数重建全部分析资源。
+            this.rebuildForConfig(cfg);
+
+            if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+              throw new Error('navigator.mediaDevices.getUserMedia 不可用（页面需要通过 https 或 localhost 提供）');
+            }
+
+            // 首次点击才申请麦克风；拒绝 / 失败都会进入 catch 做完整回退。
+            const stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              },
+              video: false,
+            });
+
+            if (generation !== this.startGeneration) {
+              // 授权弹窗期间用户点了 Stop：立即释放刚拿到的轨道。
+              stream.getTracks().forEach((track) => {
+                try { track.stop(); } catch (_) { /* noop */ }
+              });
+              return;
+            }
+            run.stream = stream;
+
+            // ---- 建立完整链路（全部为本次会话新建，不沿用旧节点/旧缓冲） ----
+            const source = this.audioContext.createMediaStreamSource(stream);
+
+            const worklet = new AudioWorkletNode(this.audioContext, 'capture-node', {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+              processorOptions: { analysisWindowSize: cfg.windowSize },
+            });
+            const windowParam = worklet.parameters.get('analysisWindowSize');
+            if (windowParam) {
+              try {
+                windowParam.value = cfg.windowSize;
+              } catch (_) {
+                windowParam.setValueAtTime(cfg.windowSize, this.audioContext.currentTime);
+              }
+              run.workletWindowSize = windowParam.value;
+            } else {
+              run.workletWindowSize = cfg.windowSize;
+            }
+
+            const analyzer = this.audioContext.createAnalyser();
+            analyzer.fftSize = cfg.fftSize; // 必须与窗口尺寸同步（选项均为 2 的幂）
+            analyzer.smoothingTimeConstant = 0;
+            run.freqData = new Uint8Array(analyzer.frequencyBinCount);
+
+            worklet.port.onmessage = (event) => {
+              const payload = event && event.data;
+              if (payload && typeof payload.windowSize === 'number') {
+                run.workletReportedWindowSize = payload.windowSize;
+              }
+              this.handleChunk(run, payload);
+            };
+
+            // mic -> capture worklet -> destination
+            //   （worklet 不写输出，接 destination 仅为保证处理器持续被拉取，与原实现一致）
+            // mic -> Analyser -> 底部对比图
+            source.connect(worklet);
+            source.connect(analyzer);
+            worklet.connect(this.audioContext.destination);
+
+            run.nodes = { source, worklet, analyzer };
+
+            this.run = run;
+            this.setState(STATE.RUNNING, '采集进行中：上下两幅对数瀑布图持续滚动');
+          } catch (error) {
+            // 任何失败（授权拒绝、设备缺失、worklet 加载失败等）都彻底清理，
+            // 回到未启动状态并给出可见提示，不留半连接。
+            this.teardownRun(run);
+            if (this.run === run) this.run = null;
+            this.lastRun = run;
+
+            if (generation === this.startGeneration) {
+              this.setState(STATE.IDLE);
+              this.showError(describeError(error));
+              this.setStatus('启动失败，已回到未启动状态（可修改参数后重试）');
+              this.emitState();
+            }
+          }
+        }
+
+        ensureWorkletModule() {
+          if (!this.workletModulePromise) {
+            this.workletModulePromise = this.audioContext.audioWorklet
+              .addModule('capture-node.js')
+              .catch((error) => {
+                // 加载失败后允许下次 Start 重新加载
+                this.workletModulePromise = null;
+                throw error;
+              });
+          }
+          return this.workletModulePromise;
+        }
+
+        // ---------------- 暂停 / 恢复 ----------------
+        async pause() {
+          if (this.state !== STATE.RUNNING) return;
+          const run = this.run;
+          if (!run) return;
+
+          // 同步闸门：点击处理一执行就置位，之后到达的 chunk 与在途渲染
+          // 提交都会被丢弃，保证暂停期间两幅图不写入任何新列。
+          run.paused = true;
+          this.setState(STATE.PAUSED, '已暂停：停止接收新样本，上下两幅瀑布图已冻结');
+
+          try {
+            if (this.audioContext && this.audioContext.state === 'running') {
+              await this.audioContext.suspend(); // 音频线程停摆：worklet 不再产出、Analyser 冻结
+            }
+          } catch (error) {
+            console.warn('AudioContext.suspend 失败：', error);
+          }
+          this.emitState();
+        }
+
+        async resume() {
+          if (this.state !== STATE.PAUSED) return;
+          const run = this.run;
+          if (!run) {
+            this.setState(STATE.IDLE);
+            return;
+          }
+
+          run.paused = false;
+          this.setState(STATE.RUNNING, '已恢复：从当前画面位置继续滚动');
+
+          try {
+            if (this.audioContext && this.audioContext.state === 'suspended') {
+              await this.audioContext.resume();
+            }
+          } catch (error) {
+            this.showError('恢复采集失败：' + describeError(error));
+            this.setState(STATE.PAUSED, '恢复失败，仍处于暂停状态');
+          }
+          this.emitState();
+        }
+
+        // ---------------- 停止：释放轨道 / 断开节点 / 清空待处理渲染 ----------------
+        stop() {
+          if (this.state === STATE.IDLE && !this.run) return;
+
+          const run = this.run;
+          this.startGeneration += 1; // 作废可能仍在 await 中的 start()
+          this.run = null;
+          if (run) this.lastRun = run;
+
+          this.setState(STATE.IDLE, '已停止：麦克风轨道已释放、节点已断开、待处理渲染已清空');
+
+          if (run) this.teardownRun(run);
+          this.clearCanvases();
+          this.clearError();
+          this.emitState();
+        }
+
+        teardownRun(run) {
+          if (!run || run.tornDown) return;
+          run.tornDown = true;
+          run.aborted = true;
+
+          // 作废全部在途渲染票据与待提交列（OfflineAudioContext 无法取消，
+          // 但所有回调凭 sessionId/run 校验直接丢弃）。
+          run.jobs.clear();
+          run.columns.clear();
+          run.pendingJobs = 0;
+
+          // 先摘掉消息入口，避免断开过程中回调再进入管线。
+          if (run.nodes && run.nodes.worklet) {
+            try { run.nodes.worklet.port.onmessage = null; } catch (_) { /* noop */ }
+          }
+
+          // 断开本次会话建立的全部节点。
+          if (run.nodes) {
+            for (const key of Object.keys(run.nodes)) {
+              const node = run.nodes[key];
+              try { node.disconnect(); } catch (_) { /* noop */ }
+            }
+          }
+          run.nodes = null;
+
+          // 释放麦克风轨道（浏览器麦克风占用指示随之消失）。
+          if (run.stream) {
+            run.stream.getTracks().forEach((track) => {
+              try { track.stop(); } catch (_) { /* noop */ }
+            });
+          }
+          run.stream = null;
+          run.freqData = null;
+        }
+
+        // ---------------- worklet 块 -> 一列分析 ----------------
+        handleChunk(run, rawData) {
+          // 生命周期闸门：只有当前 RUNNING 会话接收新样本。
+          if (this.state !== STATE.RUNNING ||
+              this.run !== run ||
+              run.aborted ||
+              run.paused) {
+            return;
+          }
+
+          const cfg = run.cfg;
+          const samples = coerceChunkSamples(rawData, cfg.windowSize);
+
+          run.columnSeq += 1;
+          const seq = run.columnSeq; // 本会话列序号，随每张渲染票据携带
+
+          // 每列一份私有的、不可变的窗化 AudioBuffer：
+          // 异步 OfflineAudioContext 渲染读取的永远是本列数据，
+          // 不会被下一块覆盖（修复原共享 audio_buffer 的数据竞争）。
+          const columnBuffer = this.audioContext.createBuffer(
+            1, cfg.windowSize, this.audioContext.sampleRate,
+          );
+          run.lastColumnBufferLength = columnBuffer.length;
+          const channelData = columnBuffer.getChannelData(0);
+          const table = run.blackman;
+          for (let i = 0; i < cfg.windowSize; i += 1) {
+            channelData[i] = samples[i] * table[i];
+          }
+
+          // 底部 Analyser 对比图：同步取数、同步滚动成列（无异步竞态）。
+          this.paintAnalyzerColumn(run);
+
+          // 顶部带通滤波器组：每个频段一个 OfflineAudioContext，
+          // 结果携带 { sessionId, columnSeq, band }，按列有序提交。
+          const column = {
+            seq,
+            amplitudes: new Float32Array(cfg.bandCount),
+            remaining: cfg.bandCount,
+            ready: false,
+          };
+          run.columns.set(seq, column);
+
+          const plan = this.buildBandPlan(cfg);
+          for (const band of plan) {
+            this.dispatchBandRender(run, column, band, columnBuffer);
+          }
+        }
+
+        // ---------------- 底部：Web Audio Analyser 对数瀑布 ----------------
+        paintAnalyzerColumn(run) {
+          const cfg = run.cfg;
+          const analyzer = run.nodes.analyzer;
+          analyzer.getByteFrequencyData(run.freqData);
+
+          const ctx = waCtx;
+          const canvas = waCanvas;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+          // 既有滚动方式：整幅位图左移 SCROLL_STEP，再在最右列画新数据。
+          ctx.drawImage(canvas, -SCROLL_STEP, 0);
+          const columnX = canvas.width - SCROLL_STEP;
+          const rowCount = canvas.height;
+          const sampleRate = this.audioContext.sampleRate;
+
+          for (let i = 0; i < rowCount; i += 1) {
+            const freq = getFrequency(rowCount, cfg.minimumFrequency, rowCount - i, cfg.octaves);
+            const binIndex = Math.round((freq * cfg.fftSize) / sampleRate);
+
+            let value = 0;
+            if (binIndex >= 0 && binIndex < run.freqData.length) {
+              value = run.freqData[binIndex];
+            }
+            const color = clampByte(Math.round(value * cfg.waMagnitudeFactor));
+            ctx.fillStyle = 'rgb(' + color + ',' + color + ',' + color + ')';
+            ctx.fillRect(columnX, i, SCROLL_STEP, SCROLL_STEP);
+          }
+
+          run.committedBottom += 1;
+          this.totalCommittedBottom += 1;
+        }
+
+        // ---------------- 顶部：单频段 OfflineAudioContext 渲染 ----------------
+        dispatchBandRender(run, column, band, sourceBuffer) {
+          const ticket = { sessionId: run.id, columnSeq: column.seq, band: band.row };
+          run.pendingJobs += 1;
+
+          const settle = (amplitude, error) => {
+            run.pendingJobs = Math.max(0, run.pendingJobs - 1);
+            this.settleBand(run, column, band, amplitude, ticket, error);
+          };
+
+          // 超过 Nyquist 的频段：原实现 continue（不设频率、不渲染），按黑色行处理。
+          if (band.skipped) {
+            settle(0, null);
+            return;
+          }
+
+          let offlineCtx;
+          try {
+            offlineCtx = new OfflineAudioContext(
+              1, run.cfg.windowSize, this.audioContext.sampleRate,
+            );
+          } catch (error) {
+            settle(0, error);
+            return;
+          }
+
+          const job = { ticket, offlineCtx };
+          run.jobs.add(job);
+
+          // 与原实现完全相同的四级 bandpass 级联（12/24/48/96dB 滚降链），
+          // 所有滤波器使用同一对数几何中心频率与 Q = center / (to - from)。
+          const createBandpass = () => {
+            const filter = offlineCtx.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.value = band.center;
+            filter.Q.value = band.q;
+            return filter;
+          };
+
+          const bp1 = createBandpass();
+          bp1.connect(offlineCtx.destination);
+
+          const bp2 = createBandpass();
+          bp2.connect(bp1);
+
+          const bp3 = createBandpass();
+          bp3.connect(bp2);
+
+          const bp4 = createBandpass();
+          bp4.connect(bp3);
+
+          const sourceNode = offlineCtx.createBufferSource();
+          sourceNode.buffer = sourceBuffer;
+          sourceNode.connect(bp4); // 信号源 -> bp4 -> bp3 -> bp2 -> bp1 -> destination
+          sourceNode.start(0);
+
+          let rendering;
+          try {
+            rendering = offlineCtx.startRendering();
+          } catch (error) {
+            run.jobs.delete(job);
+            settle(0, error);
+            return;
+          }
+
+          Promise.resolve(rendering).then(
+            (renderedBuffer) => {
+              run.jobs.delete(job);
+              const pcm = renderedBuffer.getChannelData(0);
+              let meanAmplitude = 0;
+              for (let j = 0; j < pcm.length; j += 1) {
+                meanAmplitude += Math.abs(pcm[j]);
+              }
+              meanAmplitude /= pcm.length;
+              settle(meanAmplitude, null);
+            },
+            (error) => {
+              run.jobs.delete(job);
+              // 单频段失败按 0 能量处理，保证整列一定能闭合提交。
+              settle(0, error);
+            },
+          );
+        }
+
+        settleBand(run, column, band, amplitude, ticket, error) {
+          // 票据校验：会话已停止/被取代，或会话已作废 -> 过期结果直接丢弃，
+          // 绝不写入任何画布。
+          if (run.aborted || this.run !== run) {
+            run.droppedJobs += 1;
+            this.totalDroppedJobs += 1;
+            return;
+          }
+
+          if (error || !Number.isFinite(amplitude)) amplitude = 0;
+
+          column.amplitudes[band.row] = amplitude;
+          column.remaining -= 1;
+
+          if (column.remaining <= 0) {
+            column.ready = true;
+            this.tryCommitColumns(run);
+          }
+        }
+
+        // 按列序号有序提交：即使各 Offline 渲染乱序完成，也严格按
+        // columnSeq 从左到右滚动，彻底消除回调乱序覆盖导致的错位。
+        tryCommitColumns(run) {
+          for (;;) {
+            const column = run.columns.get(run.nextCommitSeq);
+            if (!column || !column.ready) return;
+
+            run.columns.delete(run.nextCommitSeq);
+            run.nextCommitSeq += 1;
+
+            const stillLive =
+              !run.aborted &&
+              this.run === run &&
+              this.state === STATE.RUNNING &&
+              !run.paused;
+
+            if (stillLive) {
+              this.commitTopColumn(run, column);
+            } else {
+              // 暂停 / 停止 / 重启期间完成的列：丢弃，不写新画面。
+              run.droppedColumns += 1;
+            }
+          }
+        }
+
+        commitTopColumn(run, column) {
+          const ctx = topCtx;
+          const canvas = topCanvas;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+          // 整图左移一列，再在最右列一次性绘制该列全部频段像素。
+          ctx.drawImage(canvas, -SCROLL_STEP, 0);
+          const columnX = canvas.width - SCROLL_STEP;
+          const rowCount = run.cfg.bandCount;
+          const factor = run.cfg.magnitudeFactor;
+
+          for (let i = 0; i < rowCount; i += 1) {
+            const color = clampByte(Math.round(column.amplitudes[i] * 255 * factor));
+            ctx.fillStyle = 'rgb(' + color + ',' + color + ',' + color + ')';
+            ctx.fillRect(columnX, i, SCROLL_STEP, SCROLL_STEP);
+          }
+
+          run.committedTop += 1;
+          this.totalCommittedTop += 1;
+        }
+
+        // ---------------- 可观测 / 验收 API（也供自动化测试驱动） ----------------
+        getStats() {
+          const run = this.run || this.lastRun;
+          const cfg = run ? run.cfg : this.readConfig();
+          return {
+            state: this.state,
+            audioContextState: this.audioContext ? this.audioContext.state : null,
+            sessionId: run ? run.id : this.sessionSeq,
+            currentRunPresent: this.run !== null,
+            config: {
+              windowSize: cfg.windowSize,
+              bandCount: cfg.bandCount,
+              fftSize: cfg.fftSize,
+              sampleRate: cfg.sampleRate,
+              minimumFrequency: cfg.minimumFrequency,
+              octaves: cfg.octaves,
+              magnitudeFactor: cfg.magnitudeFactor,
+              waMagnitudeFactor: cfg.waMagnitudeFactor,
+              blackmanLength: cfg.windowSize,
+            },
+            columnSeq: this.run ? this.run.columnSeq : 0,
+            committedTopColumns: this.run ? this.run.committedTop : this.totalCommittedTop,
+            committedBottomColumns: this.run ? this.run.committedBottom : this.totalCommittedBottom,
+            totalCommittedTop: this.totalCommittedTop,
+            totalCommittedBottom: this.totalCommittedBottom,
+            pendingRenders: this.run ? this.run.pendingJobs : 0,
+            droppedRenderJobs: this.totalDroppedJobs,
+            runDroppedJobs: run ? run.droppedJobs : 0,
+            droppedColumns: run ? run.droppedColumns : 0,
+            activeColumns: this.run ? this.run.columns.size : 0,
+            workletWindowSize: this.run ? this.run.workletWindowSize : null,
+            workletReportedWindowSize: this.run ? this.run.workletReportedWindowSize : null,
+            lastColumnBufferLength: this.run ? this.run.lastColumnBufferLength : 0,
+            blackmanChecksum: run ? run.blackmanChecksum : 0,
+            analyzerFftSize: (this.run && this.run.nodes && this.run.nodes.analyzer)
+              ? this.run.nodes.analyzer.fftSize
+              : null,
+            tracksLive: this.run && this.run.stream
+              ? this.run.stream.getTracks().filter((track) => track.readyState === 'live').length
+              : 0,
+            topCanvas: { width: topCanvas.width, height: topCanvas.height },
+            waCanvas: { width: waCanvas.width, height: waCanvas.height },
+            errorVisible: !errorBanner.hidden,
+          };
+        }
+
+        installTestApi() {
+          const app = this;
+          window.WABPS = {
+            version: 2,
+            STATE,
+            getState: () => app.state,
+            getStats: () => app.getStats(),
+            getConfig: () => ({ ...app.readConfig(), blackmanLength: app.readConfig().windowSize }),
+            getBandPlan: () => app.buildBandPlan(app.run ? app.run.cfg : app.readConfig()),
+            start: () => app.start(),
+            pause: () => app.pause(),
+            resume: () => app.resume(),
+            stop: () => app.stop(),
+            setParams: (params) => {
+              if (params && params.windowSize != null) windowSelect.value = String(params.windowSize);
+              if (params && params.bandCount != null) bandSelect.value = String(params.bandCount);
+              app.emitState();
+              return app.readConfig();
+            },
+            // 测试辅助：沿真实 port.onmessage 同一条路径注入一个块，
+            // 用于确定性地验证冻结 / 滚动像素行为。生产流程不调用它。
+            __test: {
+              injectChunk: (samples) => {
+                if (!app.run) throw new Error('WABPS.__test.injectChunk: no active session');
+                const size = app.run.cfg.windowSize;
+                let data = samples;
+                if (samples && !(samples instanceof Float32Array)) {
+                  data = Float32Array.from(samples);
+                }
+                if (data.length < size) {
+                  const padded = new Float32Array(size);
+                  padded.set(data);
+                  data = padded;
+                }
+                app.handleChunk(app.run, data);
+                return app.getStats();
+              },
+              // 生成一个满幅正弦块（指定频率，默认 1000Hz）。
+              makeSineChunk: (frequency, amplitude) => {
+                const cfg = app.run ? app.run.cfg : app.readConfig();
+                const size = cfg.windowSize;
+                const sr = cfg.sampleRate;
+                const freq = frequency || 1000;
+                const amp = amplitude == null ? 0.9 : amplitude;
+                const chunk = new Float32Array(size);
+                for (let i = 0; i < size; i += 1) {
+                  chunk[i] = amp * Math.sin((2 * Math.PI * freq * i) / sr);
+                }
+                return chunk;
+              },
+            },
+          };
+
+          window.dispatchEvent(new CustomEvent('wabps:ready', { detail: window.WABPS }));
+        }
+      }
+
+      // 脚本位于 body 末尾，DOM 已就绪。
+      window.__wabpsApp = new SpectrumApp();
+    })();
     </script>
   </body>
 </html>

@@ -6,28 +6,16 @@ import Seed from '@seed/seed';
 import Patch from './patch';
 
 class Eme extends Patch {
+  #hasOriginalRequestMediaKeySystemAccess: boolean = false;
   #originalRequestMediaKeySystemAccess: typeof navigator.requestMediaKeySystemAccess | null = null;
 
-  patch(): void {
-    if (this.opt.eme.rmksa === 0) return;
-
-    this.console.info('Patching eme');
-
-    this.#patchRequestMediaKeySystemAccess();
-  }
-
-  restore(): void {
-    if (this.opt.eme.rmksa === 0) return;
-
-    this.console.info('Restoring eme');
-
-    this.#restoreRequestMediaKeySystemAccess();
-  }
-
   #patchRequestMediaKeySystemAccess(): void {
-    if (!this.#originalRequestMediaKeySystemAccess) {
+    if (!this.#hasOriginalRequestMediaKeySystemAccess) {
       this.#originalRequestMediaKeySystemAccess = navigator.requestMediaKeySystemAccess;
+      this.#hasOriginalRequestMediaKeySystemAccess = true;
     }
+
+    if (typeof this.#originalRequestMediaKeySystemAccess !== 'function') return;
 
     const original: typeof navigator.requestMediaKeySystemAccess = this.#originalRequestMediaKeySystemAccess;
 
@@ -59,11 +47,27 @@ class Eme extends Patch {
   }
 
   #restoreRequestMediaKeySystemAccess(): void {
-    if (this.#originalRequestMediaKeySystemAccess) {
-      navigator.requestMediaKeySystemAccess = this.#originalRequestMediaKeySystemAccess;
+    if (this.#hasOriginalRequestMediaKeySystemAccess) {
+      navigator.requestMediaKeySystemAccess = this
+        .#originalRequestMediaKeySystemAccess as typeof navigator.requestMediaKeySystemAccess;
     }
 
+    this.#hasOriginalRequestMediaKeySystemAccess = false;
     this.#originalRequestMediaKeySystemAccess = null;
+  }
+
+  protected apply(): void {
+    if (this.opt.eme.rmksa === 0) return;
+
+    this.console.info('Patching eme');
+
+    this.#patchRequestMediaKeySystemAccess();
+  }
+
+  protected revert(): void {
+    this.console.info('Restoring eme');
+
+    this.#restoreRequestMediaKeySystemAccess();
   }
 }
 

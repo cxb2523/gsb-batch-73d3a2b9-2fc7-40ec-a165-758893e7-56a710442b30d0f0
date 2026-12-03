@@ -4,6 +4,8 @@ import type Console from '@logger/interfaces/console';
 import Seed from '@seed/seed';
 
 abstract class Patch {
+  #active: boolean = false;
+
   protected seed: Seed;
 
   constructor(
@@ -14,8 +16,33 @@ abstract class Patch {
     this.seed = new Seed(opt.seed);
   }
 
-  abstract patch(): void;
-  abstract restore(): void;
+  /**
+   * Installs this patch. Calling patch() while it is already active is a no-op,
+   * so repeated enable() calls never stack an extra wrapper around browser APIs.
+   */
+  patch(): void {
+    if (this.#active) return;
+
+    this.#active = true;
+
+    this.apply();
+  }
+
+  /**
+   * Removes this patch. Restoring always puts back the exact original references
+   * captured by apply(); it is a no-op when the patch is not active.
+   */
+  restore(): void {
+    if (!this.#active) return;
+
+    this.#active = false;
+
+    this.revert();
+  }
+
+  protected abstract apply(): void;
+
+  protected abstract revert(): void;
 }
 
 export default Patch;

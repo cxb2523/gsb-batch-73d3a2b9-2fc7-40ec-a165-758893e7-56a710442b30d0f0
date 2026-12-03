@@ -3,38 +3,27 @@ import ChaosEvent from '@dispatcher/enum/chaosEvent';
 import Patch from './patch';
 
 class Timers extends Patch {
+  #hasOriginalSetTimeout: boolean = false;
   #originalSetTimeout: typeof setTimeout | null = null;
+
+  #hasOriginalSetInterval: boolean = false;
   #originalSetInterval: typeof setInterval | null = null;
+
+  #hasOriginalRequestAnimationFrame: boolean = false;
   #originalRequestAnimationFrame: typeof requestAnimationFrame | null = null;
+
   #originalRafAnchor: number | null = null;
 
-  patch(): void {
-    if (this.opt.timer.throttle === 1.0) return;
-
-    this.console.info('Patching timers');
-
-    this.#patchSetTimeout();
-    this.#patchSetInterval();
-    this.#patchRequestAnimationFrame();
-  }
-
-  restore(): void {
-    if (this.opt.timer.throttle === 1.0) return;
-
-    this.console.info('Restoring timers');
-
-    this.#restoreSetTimeout();
-    this.#restoreSetInterval();
-    this.#restoreRequestAnimationFrame();
-  }
-
   #patchSetTimeout(): void {
-    if (!this.#originalSetTimeout) {
+    if (!this.#hasOriginalSetTimeout) {
       this.#originalSetTimeout = window.setTimeout;
+      this.#hasOriginalSetTimeout = true;
     }
 
+    if (typeof this.#originalSetTimeout !== 'function') return;
+
     const original: (handler: TimerHandler, timeout?: number, ...args: Array<unknown>) => number =
-      this.#originalSetTimeout!;
+      this.#originalSetTimeout;
 
     const patched: typeof setTimeout = ((
       handler: TimerHandler,
@@ -69,12 +58,15 @@ class Timers extends Patch {
   }
 
   #patchSetInterval(): void {
-    if (!this.#originalSetInterval) {
+    if (!this.#hasOriginalSetInterval) {
       this.#originalSetInterval = window.setInterval;
+      this.#hasOriginalSetInterval = true;
     }
 
+    if (typeof this.#originalSetInterval !== 'function') return;
+
     const original: (handler: TimerHandler, timeout?: number, ...args: Array<unknown>) => number =
-      this.#originalSetInterval!;
+      this.#originalSetInterval;
 
     const patched: typeof setInterval = ((
       handler: TimerHandler,
@@ -109,11 +101,16 @@ class Timers extends Patch {
   }
 
   #patchRequestAnimationFrame(): void {
-    if (!this.#originalRequestAnimationFrame) {
+    if (!this.#hasOriginalRequestAnimationFrame) {
       this.#originalRequestAnimationFrame = window.requestAnimationFrame;
+      this.#hasOriginalRequestAnimationFrame = true;
     }
 
-    const original: typeof requestAnimationFrame = this.#originalRequestAnimationFrame!;
+    if (typeof this.#originalRequestAnimationFrame !== 'function') return;
+
+    const original: typeof requestAnimationFrame = this.#originalRequestAnimationFrame;
+
+    this.#originalRafAnchor = null;
 
     const patched: typeof requestAnimationFrame = ((callback: FrameRequestCallback): number => {
       const t: number = this.opt.timer.throttle;
@@ -140,28 +137,49 @@ class Timers extends Patch {
   }
 
   #restoreSetTimeout(): void {
-    if (this.#originalSetTimeout) {
-      window.setTimeout = this.#originalSetTimeout;
+    if (this.#hasOriginalSetTimeout) {
+      window.setTimeout = this.#originalSetTimeout as typeof setTimeout;
     }
 
+    this.#hasOriginalSetTimeout = false;
     this.#originalSetTimeout = null;
   }
 
   #restoreSetInterval(): void {
-    if (this.#originalSetInterval) {
-      window.setInterval = this.#originalSetInterval;
+    if (this.#hasOriginalSetInterval) {
+      window.setInterval = this.#originalSetInterval as typeof setInterval;
     }
 
+    this.#hasOriginalSetInterval = false;
     this.#originalSetInterval = null;
   }
 
   #restoreRequestAnimationFrame(): void {
-    if (this.#originalRequestAnimationFrame) {
-      window.requestAnimationFrame = this.#originalRequestAnimationFrame;
+    if (this.#hasOriginalRequestAnimationFrame) {
+      window.requestAnimationFrame = this.#originalRequestAnimationFrame as typeof requestAnimationFrame;
     }
 
+    this.#hasOriginalRequestAnimationFrame = false;
     this.#originalRequestAnimationFrame = null;
     this.#originalRafAnchor = null;
+  }
+
+  protected apply(): void {
+    if (this.opt.timer.throttle === 1.0) return;
+
+    this.console.info('Patching timers');
+
+    this.#patchSetTimeout();
+    this.#patchSetInterval();
+    this.#patchRequestAnimationFrame();
+  }
+
+  protected revert(): void {
+    this.console.info('Restoring timers');
+
+    this.#restoreSetTimeout();
+    this.#restoreSetInterval();
+    this.#restoreRequestAnimationFrame();
   }
 }
 

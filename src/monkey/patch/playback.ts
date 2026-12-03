@@ -3,6 +3,7 @@ import ChaosEvent from '@dispatcher/enum/chaosEvent';
 import Patch from './patch';
 
 class Playback extends Patch {
+  #hasOriginalCreateElement: boolean = false;
   #originalCreateElement: typeof Document.prototype.createElement | null = null;
 
   #observer: MutationObserver | null = null;
@@ -10,35 +11,15 @@ class Playback extends Patch {
   #wired: Set<HTMLVideoElement> = new Set();
   #onTickMap: Map<HTMLVideoElement, EventListener> = new Map();
 
-  patch(): void {
-    if (this.opt.playback.seek === 0 && this.opt.playback.stall === 0) return;
-
-    this.console.info('Patching playback');
-
-    this.#patchCreateVideoElement();
-    this.#wireAll();
-
-    // Start a short-lived observer only if nothing is wired yet
-    if (this.#wired.size === 0) {
-      this.#observeDOM();
-    }
-  }
-
-  restore(): void {
-    if (this.opt.playback.seek === 0 && this.opt.playback.stall === 0) return;
-
-    this.console.info('Restoring playback');
-
-    this.#restoreCreateVideoElement();
-    this.#unwireAll();
-  }
-
   #patchCreateVideoElement(): void {
-    if (!this.#originalCreateElement) {
+    if (!this.#hasOriginalCreateElement) {
       this.#originalCreateElement = Document.prototype.createElement;
+      this.#hasOriginalCreateElement = true;
     }
 
-    const original: typeof Document.prototype.createElement = this.#originalCreateElement!;
+    if (typeof this.#originalCreateElement !== 'function') return;
+
+    const original: typeof Document.prototype.createElement = this.#originalCreateElement;
     const wire: (el: HTMLVideoElement) => void = this.#wire.bind(this);
 
     Document.prototype.createElement = function (
@@ -56,9 +37,12 @@ class Playback extends Patch {
   }
 
   #restoreCreateVideoElement(): void {
-    if (this.#originalCreateElement) {
-      Document.prototype.createElement = this.#originalCreateElement;
+    if (this.#hasOriginalCreateElement) {
+      Document.prototype.createElement = this
+        .#originalCreateElement as typeof Document.prototype.createElement;
     }
+
+    this.#hasOriginalCreateElement = false;
     this.#originalCreateElement = null;
   }
 
@@ -75,11 +59,17 @@ class Playback extends Patch {
       }
 
       if (this.#observer && this.#wired.size !== 0) {
-        this.#observer.disconnect();
-        this.#observer = null;
+        this.#disconnectObserver();
       }
     });
     this.#observer.observe(document, {childList: true, subtree: true});
+  }
+
+  #disconnectObserver(): void {
+    if (this.#observer) {
+      this.#observer.disconnect();
+      this.#observer = null;
+    }
   }
 
   #scanNode(root: Element): void {
@@ -155,6 +145,31 @@ class Playback extends Patch {
     for (const el of this.#wired) {
       this.#unwire(el);
     }
+
+    this.#wired.clear();
+    this.#onTickMap.clear();
+  }
+
+  protected apply(): void {
+    if (this.opt.playback.seek === 0 && this.opt.playback.stall === 0) return;
+
+    this.console.info('Patching playback');
+
+    this.#patchCreateVideoElement();
+    this.#wireAll();
+
+    // Start a short-lived observer only if nothing is wired yet
+    if (this.#wired.size === 0) {
+      this.#observeDOM();
+    }
+  }
+
+  protected revert(): void {
+    this.console.info('Restoring playback');
+
+    this.#restoreCreateVideoElement();
+    this.#disconnectObserver();
+    this.#unwireAll();
   }
 }
 

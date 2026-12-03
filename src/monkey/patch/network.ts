@@ -8,31 +8,21 @@ import Patch from './patch';
 const ORIGINAL_SET_TIMEOUT: typeof window.setTimeout = window.setTimeout.bind(window);
 
 class Network extends Patch {
+  #hasOriginalFetch: boolean = false;
   #originalFetch: typeof fetch | null = null;
+
+  #hasOriginalXHR: boolean = false;
   #originalXHR: typeof XMLHttpRequest | null = null;
 
-  patch(): void {
-    if (this.opt.http.fail === 0 && this.opt.http.delay === 0) return;
-
-    this.console.info('Patching network');
-
-    this.#patchFetch();
-    this.#patchXMLHttpRequest();
-  }
-
-  restore(): void {
-    if (this.opt.http.fail === 0 && this.opt.http.delay === 0) return;
-
-    this.console.info('Restoring network');
-
-    this.#restoreFetch();
-    this.#restoreXMLHttpRequest();
-  }
-
   #patchFetch(): void {
-    if (!this.#originalFetch) {
+    if (!this.#hasOriginalFetch) {
+      // Keep a reference to the value as it was before the first patch: it is the
+      // exact reference that must be restored on disable, even if it was undefined.
       this.#originalFetch = window.fetch;
+      this.#hasOriginalFetch = true;
     }
+
+    if (typeof this.#originalFetch !== 'function') return;
 
     const original: typeof fetch = this.#originalFetch;
     const httpChaos: Required<HttpChaosOptions> = this.opt.http;
@@ -83,9 +73,12 @@ class Network extends Patch {
   }
 
   #patchXMLHttpRequest(): void {
-    if (!this.#originalXHR) {
+    if (!this.#hasOriginalXHR) {
       this.#originalXHR = window.XMLHttpRequest;
+      this.#hasOriginalXHR = true;
     }
+
+    if (typeof this.#originalXHR !== 'function') return;
 
     const RealXHR: typeof XMLHttpRequest = this.#originalXHR;
     const dispatcher: Dispatcher = this.dispatcher;
@@ -372,19 +365,38 @@ class Network extends Patch {
   }
 
   #restoreFetch(): void {
-    if (this.#originalFetch) {
-      window.fetch = this.#originalFetch;
+    if (this.#hasOriginalFetch) {
+      // Restore the exact reference that was captured before patching.
+      window.fetch = this.#originalFetch as typeof fetch;
     }
 
+    this.#hasOriginalFetch = false;
     this.#originalFetch = null;
   }
 
   #restoreXMLHttpRequest(): void {
-    if (this.#originalXHR) {
-      window.XMLHttpRequest = this.#originalXHR;
+    if (this.#hasOriginalXHR) {
+      window.XMLHttpRequest = this.#originalXHR as typeof XMLHttpRequest;
     }
 
+    this.#hasOriginalXHR = false;
     this.#originalXHR = null;
+  }
+
+  protected apply(): void {
+    if (this.opt.http.fail === 0 && this.opt.http.delay === 0) return;
+
+    this.console.info('Patching network');
+
+    this.#patchFetch();
+    this.#patchXMLHttpRequest();
+  }
+
+  protected revert(): void {
+    this.console.info('Restoring network');
+
+    this.#restoreFetch();
+    this.#restoreXMLHttpRequest();
   }
 }
 

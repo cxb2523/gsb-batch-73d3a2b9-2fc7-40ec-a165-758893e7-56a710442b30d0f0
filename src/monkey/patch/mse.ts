@@ -6,28 +6,18 @@ import Seed from '@seed/seed';
 import Patch from './patch';
 
 class Mse extends Patch {
+  #hasOriginalMediaSourceAddSourceBuffer: boolean = false;
   #originalMediaSourceAddSourceBuffer: ((this: MediaSource, type: string) => SourceBuffer) | null = null;
 
-  patch(): void {
-    if (this.opt.mse.append === 0) return;
-
-    this.console.info('Patching mse');
-
-    this.#patchMediaSourceAddSourceBuffer();
-  }
-
-  restore(): void {
-    if (this.opt.mse.append === 0) return;
-
-    this.console.info('Restoring mse');
-
-    this.#restoreMediaSourceAddSourceBuffer();
-  }
-
   #patchMediaSourceAddSourceBuffer(): void {
-    if (!this.#originalMediaSourceAddSourceBuffer) {
+    if (!this.#hasOriginalMediaSourceAddSourceBuffer) {
+      if (typeof window.MediaSource === 'undefined') return;
+
       this.#originalMediaSourceAddSourceBuffer = window.MediaSource.prototype.addSourceBuffer;
+      this.#hasOriginalMediaSourceAddSourceBuffer = true;
     }
+
+    if (typeof this.#originalMediaSourceAddSourceBuffer !== 'function') return;
 
     const originalAddSourceBuffer: (this: MediaSource, type: string) => SourceBuffer =
       this.#originalMediaSourceAddSourceBuffer;
@@ -86,11 +76,29 @@ class Mse extends Patch {
   }
 
   #restoreMediaSourceAddSourceBuffer(): void {
-    if (this.#originalMediaSourceAddSourceBuffer) {
-      window.MediaSource.prototype.addSourceBuffer = this.#originalMediaSourceAddSourceBuffer;
+    if (this.#hasOriginalMediaSourceAddSourceBuffer) {
+      window.MediaSource.prototype.addSourceBuffer = this.#originalMediaSourceAddSourceBuffer as (
+        this: MediaSource,
+        type: string
+      ) => SourceBuffer;
     }
 
+    this.#hasOriginalMediaSourceAddSourceBuffer = false;
     this.#originalMediaSourceAddSourceBuffer = null;
+  }
+
+  protected apply(): void {
+    if (this.opt.mse.append === 0) return;
+
+    this.console.info('Patching mse');
+
+    this.#patchMediaSourceAddSourceBuffer();
+  }
+
+  protected revert(): void {
+    this.console.info('Restoring mse');
+
+    this.#restoreMediaSourceAddSourceBuffer();
   }
 }
 

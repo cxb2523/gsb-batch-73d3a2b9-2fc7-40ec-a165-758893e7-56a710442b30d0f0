@@ -1,3 +1,4 @@
+import deepClone from './deepClone';
 import ChaosLevel from './enum/chaosLevel';
 import ChaosOptions from './interfaces/chaosOptions';
 import EmeChaosOptions from './interfaces/emeChaosOptions';
@@ -42,31 +43,61 @@ class Config {
   };
 
   constructor(opt: ChaosOptions | ChaosLevel) {
-    let resolvedOpt: ChaosOptions = {};
+    this.update(opt);
+  }
 
-    if (typeof opt === 'string') {
-      const chaosPreset: ChaosOptions = this.#chaosPresets[opt];
-      if (!chaosPreset) {
-        throw new Error(
-          `Unknown chaos level "${opt}". Valid chaos levels: ${Object.keys(this.#chaosPresets).join(', ')}`
-        );
-      }
-      resolvedOpt = chaosPreset;
-    } else {
-      resolvedOpt = opt;
+  update(opt: ChaosOptions | ChaosLevel): void {
+    const resolvedOpt: ChaosOptions = this.#resolve(opt);
+    const sanitizedOpt: Partial<ChaosOptions> = this.#sanitizeOpt(resolvedOpt);
+
+    if (sanitizedOpt.eme !== undefined) {
+      Object.assign(this.#options.eme, sanitizedOpt.eme);
     }
 
-    this.#update(resolvedOpt);
+    if (sanitizedOpt.http !== undefined) {
+      Object.assign(this.#options.http, sanitizedOpt.http);
+    }
+
+    if (sanitizedOpt.mse !== undefined) {
+      Object.assign(this.#options.mse, sanitizedOpt.mse);
+    }
+
+    if (sanitizedOpt.playback !== undefined) {
+      Object.assign(this.#options.playback, sanitizedOpt.playback);
+    }
+
+    if (sanitizedOpt.timer !== undefined) {
+      Object.assign(this.#options.timer, sanitizedOpt.timer);
+    }
+
+    if (sanitizedOpt.seed !== undefined) {
+      this.#options.seed = sanitizedOpt.seed;
+    }
+
+    if (sanitizedOpt.quiet !== undefined) {
+      this.#options.quiet = sanitizedOpt.quiet;
+    }
   }
 
   get opt(): DeepRequired<ChaosOptions> {
     return this.#options;
   }
 
-  #update(opt: ChaosOptions): void {
-    const sanitizedOpt: Partial<ChaosOptions> = this.#sanitizeOpt(opt);
+  #resolve(opt: ChaosOptions | ChaosLevel): ChaosOptions {
+    if (typeof opt !== 'string') {
+      return deepClone(opt);
+    }
 
-    this.#options = Object.assign(this.#options, sanitizedOpt);
+    const chaosPreset: ChaosOptions | undefined = this.#chaosPresets[opt];
+    if (!chaosPreset) {
+      throw new Error(
+        `Unknown chaos level "${opt}". Valid chaos levels: ${Object.keys(this.#chaosPresets).join(', ')}`
+      );
+    }
+
+    // Presets are shared by every Config instance: copy them so a caller can never
+    // mutate the preset table through the resolved options.
+    return deepClone(chaosPreset);
   }
 
   #sanitizeOpt(opt: Partial<ChaosOptions>): Partial<ChaosOptions> {
